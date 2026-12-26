@@ -1,0 +1,36 @@
+{
+  "title": "Balance parallel evaluation batches",
+  "objective": "Minimize the 95th percentile of peak worker bytes divided by ideal load over 32 simulated three-worker batches. Split eight copies of each input between workers within twelve trials.",
+  "direction": "min",
+  "metric": "P95 imbalance ratio",
+  "solution": "challenges/balance/policy.json",
+  "inputs": [
+    "engine.js",
+    "hosted.js",
+    "cli.js",
+    "search.js",
+    "adapters.js",
+    "challenges/workloads.js",
+    "challenges/balance/evaluate.js"
+  ],
+  "proposalInputs": [
+    "challenges/search/propose.js"
+  ],
+  "evaluate": [
+    "bun",
+    "--no-env-file",
+    "challenges/balance/evaluate.js"
+  ],
+  "propose": [
+    "bun",
+    "--no-env-file",
+    "challenges/search/propose.js"
+  ],
+  "ideas": [
+    "Compare restart intervals for balance.",
+    "Test a smaller local search radius for balance."
+  ],
+  "timeoutMs": 15000,
+  "bounds": [[1,10,1],[5,100,1],[0,80,1]],
+  "confirmation": {"flag": "--confirm"}
+}

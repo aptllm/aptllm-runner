@@ -1,0 +1,13 @@
+{
+  "title": "Escape plateaus while preserving refinement",
+  "objective": "Minimize mean final error over 128 paired smooth and plateau tasks after twelve six-choice menus. Use the ideal selector to isolate proposal quality. Confirmation must preserve both task means.",
+  "metric": "Mean final error",
+  "direction": "min",
+  "solution": "challenges/rust-adaptive/policy.json",
+  "inputs": ["src/search.rs","src/progress.rs","challenges/rust-adaptive/bench.rs","challenges/rust-adaptive/evaluate.py"],
+  "evaluate": ["python3","-I","-B","challenges/rust-adaptive/evaluate.py"],
+  "ideas": ["Tune refinement radius.", "Adjust global fraction during refinement.", "Tune the exploration radius.", "Adjust global fraction during exploration.", "Tune patience after a stalled search."],
+  "timeoutMs": 20000,
+  "confirmation": {"flag":"--confirm","guards":[{"metric":"smooth","direction":"min","tolerance":0},{"metric":"plateau","direction":"min","tolerance":0}]},
+  "bounds": [[1,100,1],[0,100,1],[1,100,1],[0,100,1],[1,12,1]]
+}

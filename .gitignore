@@ -1,0 +1,12 @@
+.aptllm/
+.nest/
+.env*
+*.sqlite*
+node_modules/
+.DS_Store
+
+__pycache__/
+/local-review/
+/plan.json
+
+/target/

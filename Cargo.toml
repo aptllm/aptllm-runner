@@ -1,0 +1,21 @@
+[package]
+name = "aptllm-runner"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+connectllm = { version = "=0.3.0", default-features = false, features = ["openai", "local"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "time", "process", "io-util", "signal"] }
+sha2 = "0.11"
+hex = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+uuid = { version = "1", features = ["v4", "serde"] }

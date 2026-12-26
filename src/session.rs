@@ -1,0 +1,176 @@
+use crate::{
+    Args, Journal, Snapshot, Worker, better, head, regressions, save, snapshot::numeric_json,
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::{fs, process::Command, time::Duration};
+use tokio::time::{sleep, timeout};
+
+pub async fn local(args: &Args, worker: &mut Worker) -> Result<()> {
+    let cap = args.cycles.unwrap_or(1);
+    let mut used = if args.cycles.is_some() {
+        worker.state.spent
+    } else {
+        0
+    };
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    while used < cap {
+        ensure!(
+            head(&worker.root)? == worker.snap.revision,
+            "Checkout changed"
+        );
+        used += 1;
+        if args.cycles.is_some() {
+            // Debit before doing any work, even if this process is killed mid-cycle.
+            worker.state.spent = used;
+            save(&worker.path, &worker.state)?;
+        }
+        let review = timeout(
+            Duration::from_secs(args.seconds),
+            worker.search(args.evaluations, None, None),
+        )
+        .await
+        .context("Cycle timed out")??;
+        println!("{review}");
+        draft(
+            args,
+            &worker.root,
+            &worker.snap,
+            &worker.path,
+            &worker.state,
+            &review,
+        )
+        .await?;
+        if used == cap || review["proposals"] == 0 {
+            break;
+        }
+        tokio::select! {
+            _ = term.recv() => break,
+            _ = interrupt.recv() => break,
+            _ = sleep(Duration::from_secs(args.pause)) => {}
+        }
+    }
+    Ok(())
+}
+
+pub async fn draft(
+    args: &Args,
+    root: &Path,
+    snap: &Snapshot,
+    path: &Path,
+    state: &Journal,
+    review: &Value,
+) -> Result<()> {
+    let Some(seconds) = args.draft_seconds else {
+        return Ok(());
+    };
+    if review["state"] != "passed" {
+        return Ok(());
+    }
+    timeout(
+        Duration::from_secs(seconds),
+        replay(root, snap, path, state, review),
+    )
+    .await
+    .context("Draft replay timeout")?
+}
+
+async fn replay(
+    root: &Path,
+    snap: &Snapshot,
+    path: &Path,
+    state: &Journal,
+    review: &Value,
+) -> Result<()> {
+    let c = &snap.c;
+    let revision = &snap.revision;
+    let point: Vec<f64> = serde_json::from_value(review["candidate"].clone())?;
+    let winner = review["winner"].as_u64().context("Missing winner")?;
+    ensure!(head(root)? == *revision, "Checkout changed");
+    let (base, _) = snap.measure(&snap.original, false).await?;
+    let (best, _) = snap.measure(&point, false).await?;
+    let (reference, a) = snap.measure(&snap.original, true).await?;
+    let (score, b) = snap.measure(&point, true).await?;
+    let confirmation = &review["confirmation"];
+    ensure!(
+        better(&c.direction, best, base)
+            && better(&c.direction, score, reference)
+            && review["baseline"].as_f64() == Some(base)
+            && review["best"].as_f64() == Some(best)
+            && confirmation["reference"].as_f64() == Some(reference)
+            && confirmation["score"].as_f64() == Some(score)
+            && confirmation["metrics"] == json!([a, b])
+            && regressions(&c.confirmation.guards, &a, &b)?.is_empty(),
+        "Draft replay changed"
+    );
+    let name = &c.solution;
+    let original = Command::new("git")
+        .current_dir(root)
+        .args(["cat-file", "blob", &format!("{revision}:{name}")])
+        .output()?;
+    ensure!(original.status.success(), "Missing solution");
+    let temp = tempfile::tempdir()?;
+    let candidate = numeric_json(&point)?;
+    for (side, content) in [("a", &original.stdout[..]), ("b", candidate.as_bytes())] {
+        let path = temp.path().join(side).join(name);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, content)?;
+    }
+    let diff = Command::new("git")
+        .current_dir(temp.path())
+        .args([
+            "diff",
+            "--no-index",
+            "--no-prefix",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--text",
+            "--",
+            &format!("a/{name}"),
+            &format!("b/{name}"),
+        ])
+        .output()?;
+    ensure!(
+        diff.status.code() == Some(1) && !diff.stdout.is_empty(),
+        "No candidate patch"
+    );
+    let prefix = format!(
+        "{}.trial-{winner}-",
+        path.file_stem().unwrap().to_string_lossy()
+    );
+    let tmp = tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempdir_in(path.parent().unwrap())
+        .context("Create private draft directory")?;
+    let benchmark = snap.fingerprint()?;
+    let mut evidence = review.clone();
+    evidence.as_object_mut().unwrap().remove("journal");
+    evidence["settings"] = state.settings.clone();
+    evidence["benchmark"] = json!(benchmark);
+    evidence["replayEvaluations"] = json!(4);
+    fs::write(tmp.path().join("candidate.patch"), diff.stdout)?;
+    fs::write(
+        tmp.path().join("review.json"),
+        serde_json::to_vec_pretty(&evidence)?,
+    )?;
+    ensure!(head(root)? == *revision, "Checkout changed");
+    // Publish PR.md last as the completion marker, without renaming a directory tree.
+    let mut marker = tempfile::NamedTempFile::new_in(tmp.path())?;
+    std::io::Write::write_all(&mut marker,
+        format!(
+            "Update {name}\n\nBase {revision}\n\nBenchmark {benchmark}\n\nTrial {winner} moved development from {base} to {best} and confirmation from {reference} to {score}. All four measurements replayed locally. Review the patch and validate independently before adoption.\n"
+        ).as_bytes(),
+    )?;
+    marker.as_file().sync_all()?;
+    marker
+        .persist_noclobber(tmp.path().join("PR.md"))
+        .context("Publish draft marker")?;
+    let target = tmp.keep();
+    println!(
+        "{}",
+        json!({"state":"draft-ready","out":target,"winner":winner})
+    );
+    Ok(())
+}

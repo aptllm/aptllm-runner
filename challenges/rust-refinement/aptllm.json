@@ -1,0 +1,48 @@
+{
+  "title": "Refine promising numeric checkpoints",
+  "objective": "Minimize final squared error when an ideal selector takes the best of six choices at each of eight steps. Use 64 deterministic four-dimensional tasks and a separate confirmation seed. This isolates the Rust generator from model performance.",
+  "metric": "Mean squared distance",
+  "direction": "min",
+  "solution": "challenges/rust-refinement/policy.json",
+  "inputs": [
+    "src/search.rs",
+    "challenges/menu_bench.rs",
+    "challenges/menu.py"
+  ],
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/menu.py",
+    "refinement"
+  ],
+  "proposalInputs": [
+    "challenges/menu_propose.py"
+  ],
+  "propose": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/menu_propose.py"
+  ],
+  "ideas": [
+    "Tune local search radius.",
+    "Change the fraction of global candidates."
+  ],
+  "timeoutMs": 20000,
+  "confirmation": {
+    "flag": "--confirm"
+  },
+  "bounds": [
+    [
+      1,
+      100,
+      1
+    ],
+    [
+      0,
+      100,
+      1
+    ]
+  ]
+}

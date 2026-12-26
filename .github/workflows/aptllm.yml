@@ -1,0 +1,120 @@
+name: AptLLM policy review
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: policy-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      names: ${{ steps.measure.outputs.names }}
+      failed: ${{ steps.measure.outputs.failed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: base
+          persist-credentials: false
+      - if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+      - id: measure
+        working-directory: base
+        env:
+          RECEIPT_BASE: ${{ github.event.pull_request.base.sha || github.sha }}
+          RECEIPT_PR: ${{ github.event.pull_request.number || 0 }}
+        run: |
+          if [ -f scripts/policy-review.js ]; then
+            if [ "$RECEIPT_PR" = 0 ]; then
+              bun --no-env-file scripts/policy-review.js .
+            else
+              bun --no-env-file scripts/policy-review.js ../candidate
+            fi
+          else
+            exit 1
+          fi
+  tests:
+    needs: measure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        receipt: ${{ fromJSON(needs.measure.outputs.names) }}
+    name: ${{ matrix.receipt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.4
+      - if: strategy.job-index == 0
+        run: |
+          python3 -B -m unittest test_local
+          cargo test --locked
+          cargo build --locked
+          APTLLM_NATIVE_BIN="$PWD/target/debug/aptllm-runner" bun test --timeout 30000
+      - name: Measure balance
+        if: strategy.job-index == 0
+        id: balance
+        uses: aptllm/aptllm-cli@c102fcd316b23ca4932e01a186b1647fe88a0323
+        with:
+          challenge: balance
+      - name: Measure cache
+        if: strategy.job-index == 0
+        id: cache
+        uses: aptllm/aptllm-cli@c102fcd316b23ca4932e01a186b1647fe88a0323
+        with:
+          challenge: cache
+      - name: Measure rust-adaptive
+        if: strategy.job-index == 0
+        id: rust_adaptive
+        uses: aptllm/aptllm-cli@c102fcd316b23ca4932e01a186b1647fe88a0323
+        with:
+          challenge: rust-adaptive
+      - name: Measure rust-coverage
+        if: strategy.job-index == 0
+        id: rust_coverage
+        uses: aptllm/aptllm-cli@c102fcd316b23ca4932e01a186b1647fe88a0323
+        with:
+          challenge: rust-coverage
+      - name: Measure rust-refinement
+        if: strategy.job-index == 0
+        id: rust_refinement
+        uses: aptllm/aptllm-cli@c102fcd316b23ca4932e01a186b1647fe88a0323
+        with:
+          challenge: rust-refinement
+      - name: Measure search
+        if: strategy.job-index == 0
+        id: search
+        uses: aptllm/aptllm-cli@c102fcd316b23ca4932e01a186b1647fe88a0323
+        with:
+          challenge: search
+      - name: Compare Action scores with direct evaluation
+        if: strategy.job-index == 0
+        env:
+          ACTION_SCORES: >-
+            {
+              "balance": ${{ toJSON(steps.balance.outputs.score) }},
+              "cache": ${{ toJSON(steps.cache.outputs.score) }},
+              "rust-adaptive": ${{ toJSON(steps.rust_adaptive.outputs.score) }},
+              "rust-coverage": ${{ toJSON(steps.rust_coverage.outputs.score) }},
+              "rust-refinement": ${{ toJSON(steps.rust_refinement.outputs.score) }},
+              "search": ${{ toJSON(steps.search.outputs.score) }}
+            }
+        run: bun --no-env-file scripts/policy-review.js .
+      - if: needs.measure.outputs.failed == 'true'
+        run: exit 1

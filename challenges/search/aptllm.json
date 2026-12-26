@@ -1,0 +1,24 @@
+{
+  "title": "Find better compression settings in eight trials",
+  "objective": "Optimize the runner's exploration period, step size and cooling rate. Minimize mean compressed bytes across its own source files and fixed random seeds. Every output must decompress exactly.",
+  "direction": "min",
+  "metric": "Mean compressed bytes",
+  "solution": "challenges/search/policy.json",
+  "inputs": [
+    "engine.js",
+    "hosted.js",
+    "cli.js",
+    "search.js",
+    "challenges/search/evaluate.js"
+  ],
+  "proposalInputs": ["challenges/search/propose.js"],
+  "evaluate": ["bun", "--no-env-file", "challenges/search/evaluate.js"],
+  "propose": ["bun", "--no-env-file", "challenges/search/propose.js"],
+  "ideas": [
+    "Compare restart frequency under a fixed budget of eight evaluations.",
+    "Test slower cooling to retain larger late moves."
+  ],
+  "timeoutMs": 15000,
+  "bounds": [[1,10,1],[5,100,1],[0,80,1]],
+  "confirmation": {"flag": "--confirm"}
+}

@@ -1,0 +1,443 @@
+import { Database } from "bun:sqlite";
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+
+export const hash = (text) => createHash("sha256").update(text).digest("hex");
+export function check(value, message) {
+  if (!value) throw Error(message);
+}
+const safeName = /^[a-z0-9][a-z0-9-]{0,47}$/;
+function path(name) {
+  check(
+    typeof name === "string" &&
+      name
+        .split("/")
+        .every(
+          (p) =>
+            /^[\w. -]+$/.test(p) &&
+            ![".", "..", ".git", ".aptllm", ".nest"].includes(p.toLowerCase()),
+        ),
+    "Invalid challenge path",
+  );
+  return name;
+}
+function fields(items, keys) {
+  return items.map((item) =>
+    Object.fromEntries(
+      keys.filter((k) => item[k] !== undefined).map((k) => [k, item[k]]),
+    ),
+  );
+}
+// Match the public GitHub importer's canonical key order.
+export function fingerprint(c, files) {
+  const h = createHash("sha256").update(
+    JSON.stringify([c.solution, c.evaluate, c.direction, c.metric]),
+  );
+  if (c.subjects)
+    h.update(
+      JSON.stringify({
+        subjects: fields(c.subjects, ["kind", "id", "revision"]),
+      }),
+    );
+  if (c.receiptSchema)
+    h.update(JSON.stringify({ receiptSchema: c.receiptSchema }));
+  if (c.criteria)
+    h.update(
+      JSON.stringify(
+        fields(c.criteria, [
+          "name",
+          "direction",
+          "weight",
+          "scale",
+          "min",
+          "max",
+        ]),
+      ),
+    );
+  if (c.seeds) h.update(JSON.stringify(c.seeds));
+  for (const p of c.inputs)
+    h.update(JSON.stringify([p, files.get(p).length])).update(files.get(p));
+  return h.digest("hex");
+}
+export function load(root, challenge) {
+  check(safeName.test(challenge), "Invalid challenge");
+  const git = (...args) =>
+    execFileSync("git", args, {
+      cwd: root,
+      timeout: 10000,
+      maxBuffer: 8388608,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  check(
+    !git("rev-parse", "--show-prefix").toString().trim(),
+    "Use a Git checkout root",
+  );
+  const head = () => git("rev-parse", "HEAD").toString().trim();
+  const revision = head();
+  function read(file, sha = revision) {
+    check(/^[0-9a-f]{40}$/.test(sha), "Invalid revision");
+    check(
+      /^100(644|755) blob /.test(
+        git("ls-tree", sha, "--", path(file)).toString(),
+      ),
+      "Expected tracked regular file: " + file,
+    );
+    return git("cat-file", "blob", sha + ":" + file);
+  }
+  const c = JSON.parse(
+    read(
+      challenge === "default"
+        ? "aptllm.json"
+        : "challenges/" + challenge + "/aptllm.json",
+    ),
+  );
+  check(
+    ["min", "max"].includes(c.direction) &&
+      Number.isSafeInteger(c.timeoutMs) &&
+      c.timeoutMs > 0,
+    "Invalid evaluation policy",
+  );
+  check(!c.seeds, "Repeated-seed scoring is unsupported");
+  const proposals = c.proposalInputs ?? [];
+  const all = [c.solution, ...c.inputs, ...proposals];
+  check(
+    all.length === new Set(all).size && all.length <= 129,
+    "Duplicate paths or too many inputs",
+  );
+  const files = new Map(all.map((p) => [p, read(p)]));
+  check(
+    [...files.values()].reduce((n, b) => n + b.length, 0) <= 8388608,
+    "Inputs exceed 8 MiB",
+  );
+  return {
+    c,
+    files,
+    read,
+    head,
+    revision,
+    benchmark: fingerprint(c, files),
+    original: files.get(c.solution).toString(),
+  };
+}
+export function score(c, data) {
+  if (c.receiptSchema)
+    check(
+      typeof data.receipt === "string" &&
+        JSON.parse(data.receipt).schema === c.receiptSchema,
+      "Invalid receipt",
+    );
+  if (!c.criteria) {
+    check(Number.isFinite(data.score), "Invalid score");
+    return data.score;
+  }
+  let total = 0;
+  check(
+    c.criteria.some((x) => x.weight > 0),
+    "Missing scoring weight",
+  );
+  for (const x of c.criteria) {
+    const n = data.metrics?.[x.name];
+    check(
+      Number.isFinite(n) &&
+        n >= (x.min ?? -Infinity) &&
+        n <= (x.max ?? Infinity),
+      "Metric failed: " + x.name,
+    );
+    check(
+      ["min", "max"].includes(x.direction) &&
+        Number.isFinite(x.weight) &&
+        x.weight >= 0 &&
+        (x.scale ?? 1) > 0,
+      "Invalid criterion",
+    );
+    total +=
+      (((x.direction === c.direction ? 1 : -1) * n) / (x.scale ?? 1)) *
+      x.weight;
+  }
+  check(Number.isFinite(total), "Invalid composite");
+  return total;
+}
+// rustup otherwise looks for toolchains under the empty evaluation HOME.
+function evaluatorPath(c) {
+  if (c.inputs.some((path) => path.endsWith(".rs"))) {
+    try {
+      const rustc = execFileSync("rustup", ["which", "rustc"], {
+        encoding: "utf8",
+        stdio: "pipe",
+        timeout: 3000,
+      }).trim();
+      if (rustc) return dirname(rustc) + delimiter + process.env.PATH;
+    } catch {
+      /* A system rustc may already be on PATH. */
+    }
+  }
+  return process.env.PATH;
+}
+export function command(snapshot, candidate, deadline, prompt) {
+  const { c, files } = snapshot;
+  const dir = mkdtempSync(join(tmpdir(), "aptllm-"));
+  try {
+    for (const p of [
+      c.solution,
+      ...c.inputs,
+      ...(prompt ? (c.proposalInputs ?? []) : []),
+    ]) {
+      const dest = join(dir, p);
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, p === c.solution ? candidate : files.get(p), {
+        flag: "wx",
+      });
+    }
+    const [program, ...args] = prompt ? c.propose : c.evaluate;
+    const timeout = Math.floor(
+      Math.min(c.timeoutMs, deadline - performance.now()),
+    );
+    check(timeout > 0, "Time budget exhausted");
+    const env = {
+      PATH: evaluatorPath(c),
+      HOME: dir,
+      TMPDIR: dir,
+      LANG: "C",
+      ...(process.env.PMETAL_BIN ? { PMETAL_BIN: process.env.PMETAL_BIN } : {}),
+    };
+    const output = execFileSync(program, args, {
+      cwd: dir,
+      env,
+      timeout,
+      killSignal: "SIGKILL",
+      maxBuffer: 1048576,
+      input: prompt ? JSON.stringify(prompt) : "",
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    return JSON.parse(output);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+export function journal(file) {
+  const db = new Database(file, { create: true, strict: true });
+  db.exec(
+    "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS trials(id TEXT PRIMARY KEY, scope TEXT, job TEXT, body TEXT); CREATE INDEX IF NOT EXISTS by_scope ON trials(scope); CREATE TABLE IF NOT EXISTS reviews(scope TEXT,winner TEXT,body TEXT,PRIMARY KEY(scope,winner)); CREATE TABLE IF NOT EXISTS reports(job TEXT PRIMARY KEY,body TEXT)",
+  );
+  return {
+    close: () => db.close(),
+    recent(scope, limit = 16) {
+      return db
+        .query(
+          "SELECT body FROM trials WHERE scope=? ORDER BY rowid DESC LIMIT ?",
+        )
+        .all(scope, limit)
+        .reverse()
+        .map((r) => JSON.parse(r.body));
+    },
+    prior(scope, task) {
+      return db
+        .query(
+          "SELECT coalesce(max(json_extract(body,'$.attempt')),0) n FROM trials WHERE scope=? AND json_extract(body,'$.task')=?",
+        )
+        .get(scope, task).n;
+    },
+    leader(scope, direction) {
+      const order = direction === "max" ? "DESC" : "ASC";
+      const r = db
+        .query(
+          "SELECT body FROM trials WHERE scope=? AND json_extract(body,'$.score') IS NOT NULL ORDER BY json_extract(body,'$.score') " +
+            order +
+            ", rowid LIMIT 1",
+        )
+        .get(scope);
+      return r && JSON.parse(r.body);
+    },
+    save(t) {
+      db.query("INSERT INTO trials VALUES(?,?,?,?)").run(
+        t.id,
+        t.scope,
+        t.job,
+        JSON.stringify(t),
+      );
+    },
+    get(scope, id) {
+      const row = db
+        .query("SELECT body FROM trials WHERE scope=? AND id=?")
+        .get(scope, id);
+      check(row, "No such attempt in this scope");
+      return JSON.parse(row.body);
+    },
+    history(scope) {
+      return db
+        .query("SELECT body FROM trials WHERE scope=? ORDER BY rowid")
+        .all(scope)
+        .map((r) => JSON.parse(r.body));
+    },
+    review(evidence) {
+      db.query("INSERT INTO reviews VALUES(?,?,?)").run(
+        evidence.scope,
+        evidence.winner,
+        JSON.stringify(evidence),
+      );
+    },
+    decision(scope, id) {
+      const row = db
+        .query("SELECT body FROM reviews WHERE scope=? AND winner=?")
+        .get(scope, id);
+      return row && JSON.parse(row.body);
+    },
+    receipt(job, value) {
+      db.query("INSERT OR REPLACE INTO reports VALUES(?,?)").run(
+        job,
+        JSON.stringify(value),
+      );
+    },
+    report(job) {
+      const r = db.query("SELECT body FROM reports WHERE job=?").get(job);
+      return r && JSON.parse(r.body);
+    },
+  };
+}
+export function experiment(snapshot, store, options) {
+  const { c, revision, benchmark } = snapshot;
+  const {
+    scope,
+    job = randomUUID(),
+    evaluations,
+    seconds,
+    task,
+    from,
+    offset = 0,
+    checkpoint,
+  } = options;
+  const start = performance.now(),
+    deadline = start + seconds * 1000;
+  let best = null,
+    baseline = null,
+    count = 0;
+  const incumbent = from ? undefined : store.leader(scope, c.direction);
+  const seen = new Set();
+  let validProposals = 0;
+  for (let i = 0; i < evaluations && performance.now() < deadline; i++) {
+    const parent =
+      i === 1 &&
+      incumbent &&
+      (c.direction === "max"
+        ? incumbent.score > best.score
+        : incumbent.score < best.score)
+        ? incumbent
+        : (best ?? from);
+    let candidate = parent?.candidate ?? snapshot.original;
+    const trial = {
+      id: randomUUID(),
+      scope,
+      job,
+      revision,
+      benchmark,
+      parent: parent?.id ?? null,
+      checkpoint: checkpoint ?? null,
+      task,
+      strategy: snapshot.strategy?.description,
+      at: new Date().toISOString(),
+      attempt: i ? offset + i : 0,
+      hypothesis: parent
+        ? "Reproduce starting checkpoint"
+        : "Repository baseline",
+      score: null,
+    };
+    const at = performance.now();
+    try {
+      if (i) {
+        const prompt = {
+          parent: { id: parent.id, candidate, score: parent.score },
+          attempt: offset + i,
+          campaign: {
+            task,
+            remainingEvaluations: evaluations - i,
+            deadline: Date.now() + Math.floor(deadline - at),
+          },
+          history: store
+            .recent(scope, snapshot.strategy?.historyLimit)
+            .map(({ id, score, hypothesis, digest, point }) => ({
+              point,
+              id,
+              score,
+              hypothesis,
+              digest,
+            })),
+        };
+        const proposal = snapshot.strategy
+          ? snapshot.strategy.propose(prompt, deadline)
+          : command(snapshot, candidate, deadline, prompt);
+        candidate = proposal.candidate;
+        check(
+          typeof proposal.hypothesis === "string" && proposal.hypothesis.trim(),
+          "Missing hypothesis",
+        );
+        trial.hypothesis = proposal.hypothesis.slice(0, 2000);
+        if (typeof proposal.note === "string")
+          trial.note = proposal.note.slice(0, 4000);
+      }
+      check(
+        typeof candidate === "string" && Buffer.byteLength(candidate) <= 262144,
+        "Invalid candidate",
+      );
+      trial.candidate = candidate;
+      trial.digest = hash(candidate);
+      try {
+        const raw = JSON.parse(candidate),
+          values = typeof raw === "number" ? [raw] : raw;
+        if (
+          Array.isArray(values) &&
+          values.length > 0 &&
+          values.length <= 64 &&
+          values.every(Number.isFinite)
+        )
+          trial.point = values;
+      } catch {
+        /* Free-form solutions are excluded from numeric memory. */
+      }
+      check(!seen.has(trial.digest), "Duplicate candidate");
+      seen.add(trial.digest);
+      const result = command(snapshot, candidate, deadline);
+      trial.metrics = result.metrics;
+      trial.receipt = result.receipt;
+      trial.score = score(c, result);
+      if (i) validProposals++;
+      if (i === 0 && options.expected !== undefined)
+        check(trial.score === options.expected, "Checkpoint score changed");
+    } catch (e) {
+      trial.error =
+        e.code ??
+        (e instanceof SyntaxError
+          ? "Invalid JSON"
+          : e.message.split("\n")[0].slice(0, 180));
+      trial.score = null;
+    }
+    trial.ms = Math.ceil(performance.now() - at);
+    trial.accepted =
+      trial.score !== null &&
+      (!best ||
+        (c.direction === "max"
+          ? trial.score > best.score
+          : trial.score < best.score));
+    if (trial.accepted) best = trial;
+    trial.best = best?.score ?? null;
+    store.save(trial);
+    count++;
+    if (!i) {
+      check(best, "Baseline failed: " + trial.error);
+      baseline = best.score;
+    }
+  }
+  check(best, "No completed measurements");
+  return {
+    job,
+    evaluations: count,
+    elapsedMs: Math.ceil(performance.now() - start),
+    baseline,
+    best: best.score,
+    validProposals,
+    winner: best.id,
+    candidate: best.candidate,
+  };
+}
