@@ -47,7 +47,7 @@ export function prepare(snapshot) {
     inputs: [...snapshot.c.inputs, ...inputs],
     evaluate: [...snapshot.c.evaluate, rule.flag],
   };
-  return { ...snapshot, files, c, guards };
+  return { ...snapshot, files, c, guards, validationInputs: snapshot.c.inputs };
 }
 
 function measure(snapshot, candidate, deadline) {

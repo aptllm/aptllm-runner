@@ -89,9 +89,9 @@ async fn replay(
     let point: Vec<f64> = serde_json::from_value(review["candidate"].clone())?;
     let winner = review["winner"].as_u64().context("Missing winner")?;
     ensure!(head(root)? == *revision, "Checkout changed");
-    let (base, _) = snap.measure(&snap.original, false).await?;
+    let (base, _) = snap.baseline(false).await?;
     let (best, _) = snap.measure(&point, false).await?;
-    let (reference, a) = snap.measure(&snap.original, true).await?;
+    let (reference, a) = snap.baseline(true).await?;
     let (score, b) = snap.measure(&point, true).await?;
     let confirmation = &review["confirmation"];
     ensure!(

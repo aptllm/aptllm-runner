@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Component, Path},
     process::{Command, Stdio},
     time::Duration,
@@ -37,14 +38,18 @@ pub struct Challenge {
     pub ideas: Vec<String>,
     inputs: Vec<String>,
     evaluate: Vec<String>,
+    pub validate: Option<Vec<String>>,
     timeout_ms: u64,
     pub confirmation: Confirmation,
     pub bounds: Option<Vec<[f64; 3]>>,
 }
 pub struct Snapshot {
     pub revision: String,
+    name: String,
     pub c: Challenge,
     pub original: Vec<f64>,
+    original_bytes: Vec<u8>,
+    executable: HashSet<String>,
     files: Vec<(String, Vec<u8>, bool)>,
 }
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
@@ -101,6 +106,11 @@ impl Snapshot {
             &c.direction,
             &c.metric,
         ))?);
+        if let Some(validate) = &c.validate {
+            state.update(serde_json::to_vec(
+                &serde_json::json!({"validate": validate}),
+            )?);
+        }
         for (path, data, hidden) in &self.files {
             if !hidden {
                 state.update(serde_json::to_vec(&(path, data.len()))?);
@@ -117,8 +127,18 @@ impl Snapshot {
             "Use a checkout root and one challenge name"
         );
         let revision = head(root)?;
-        let read = |path: &str| -> Result<Vec<u8>> {
+        let mut executable = HashSet::new();
+        let mut read = |path: &str| -> Result<Vec<u8>> {
             validate(path)?;
+            let mode = git(root, &["ls-tree", &revision, "--", path])?;
+            if mode.starts_with(b"100755 blob ") {
+                executable.insert(path.to_owned());
+            } else {
+                ensure!(
+                    mode.starts_with(b"100644 blob "),
+                    "Expected a regular file: {path}"
+                );
+            }
             let spec = format!("{revision}:{path}");
             let size = String::from_utf8(git(root, &["cat-file", "-s", &spec])?)?
                 .trim()
@@ -127,15 +147,40 @@ impl Snapshot {
             git(root, &["cat-file", "blob", &spec])
         };
         let raw: Value = serde_json::from_slice(&read(&format!("challenges/{name}/aptllm.json"))?)?;
-        for key in ["criteria", "seeds", "receiptSchema", "subjects"] {
-            ensure!(raw.get(key).is_none(), "Unsupported scoring field {key}");
+        let help = format!(
+            "Use aptllm --challenge {name} check and aptllm --challenge {name} compare --base HEAD"
+        );
+        for key in ["criteria", "seeds", "receiptSchema", "subjects", "tests"] {
+            ensure!(
+                raw.get(key).is_none(),
+                "Unsupported scoring field {key}. {help}"
+            );
         }
-        let c: Challenge = serde_json::from_value(raw)?;
+        ensure!(
+            raw.get("status").is_none_or(|s| s == "open")
+                && raw["evaluate"].is_array()
+                && raw["inputs"].is_array()
+                && raw
+                    .get("validate")
+                    .is_none_or(|v| v.is_array() && raw.get("volunteer").is_none()),
+            "Unsupported execution profile, validation or status. {help}"
+        );
+        let mut c: Challenge = serde_json::from_value(raw)
+            .with_context(|| format!("Invalid numeric challenge. {help}"))?;
+        c.metric = c.metric.trim().into();
+        let valid_command = |argv: &Vec<String>| {
+            argv.first().is_some_and(|s| !s.trim().is_empty())
+                && argv.iter().all(|s| !s.contains('\0'))
+        };
         ensure!(
             matches!(c.direction.as_str(), "min" | "max")
-                && !c.evaluate.is_empty()
-                && c.timeout_ms > 0,
-            "Invalid evaluation settings"
+                && valid_command(&c.evaluate)
+                && c.validate.as_ref().is_none_or(valid_command)
+                && (1..=2_147_478_647).contains(&c.timeout_ms)
+                && (1..=2000).contains(&c.metric.encode_utf16().count())
+                && c.inputs.len() <= 64
+                && c.confirmation.inputs.len() <= 16,
+            "Invalid evaluation settings. {help}"
         );
         ensure!(
             matches!(c.confirmation.flag.as_str(), "--confirm" | "--confirmation"),
@@ -147,15 +192,17 @@ impl Snapshot {
                 "Invalid guard"
             );
         }
+        let original_bytes = read(&c.solution)?;
+        ensure!(original_bytes.len() <= 262144, "Oversize solution");
         let original: Vec<f64> =
-            serde_json::from_slice(&read(&c.solution)?).context("Expected numeric JSON array")?;
-        let mut paths = HashSet::from([c.solution.clone()]);
+            serde_json::from_slice(&original_bytes).context("Expected numeric JSON array")?;
+        let mut paths = HashSet::from([c.solution.to_ascii_lowercase()]);
         let mut files = vec![];
         let mut total = 0;
         for (holdout, list) in [(false, &c.inputs), (true, &c.confirmation.inputs)] {
             for p in list {
                 ensure!(
-                    paths.insert(p.clone()) && paths.len() <= 129,
+                    paths.insert(p.to_ascii_lowercase()) && paths.len() <= 129,
                     "Duplicate or excessive inputs"
                 );
                 let bytes = read(p)?;
@@ -166,17 +213,73 @@ impl Snapshot {
         }
         Ok(Self {
             revision,
+            name: name.to_owned(),
             c,
             original,
+            original_bytes,
+            executable,
             files,
         })
     }
+
+    pub async fn baseline(&self, holdout: bool) -> Result<(f64, Value)> {
+        self.checked(&self.original_bytes, holdout)
+            .await?
+            .context("Baseline validation failed. Score withheld.")
+    }
+
+    pub async fn proposal(&self, point: &[f64]) -> Result<Option<f64>> {
+        Ok(self
+            .checked(numeric_json(point)?.as_bytes(), false)
+            .await?
+            .map(|(score, _)| score))
+    }
+
     pub async fn measure(&self, point: &[f64], holdout: bool) -> Result<(f64, Value)> {
+        self.checked(numeric_json(point)?.as_bytes(), holdout)
+            .await?
+            .context("Candidate validation failed. Score withheld.")
+    }
+
+    // Only a failed validation returns None. A missing program, timeout or
+    // broken evaluator interrupts the run instead of ranking partial evidence.
+    async fn checked(&self, candidate: &[u8], holdout: bool) -> Result<Option<(f64, Value)>> {
+        if let Some(argv) = &self.c.validate {
+            let (ok, _) = self
+                .execute(candidate, argv, false)
+                .await
+                .context("Validation failed to run")?;
+            if !ok {
+                return Ok(None);
+            }
+        }
+        let (ok, bytes) = self
+            .execute(candidate, &self.c.evaluate, holdout)
+            .await
+            .context("Evaluation failed to run")?;
+        ensure!(ok, "Evaluator failed: {}", self.c.evaluate[0]);
+        let data: Value = serde_json::from_slice(&bytes)?;
+        let score = data["score"].as_f64().context("Expected a finite score")?;
+        if !score.is_finite() {
+            bail!("Nonfinite score")
+        }
+        Ok(Some((score, data["metrics"].clone())))
+    }
+
+    async fn execute(
+        &self,
+        candidate: &[u8],
+        argv: &[String],
+        holdout: bool,
+    ) -> Result<(bool, Vec<u8>)> {
         let tmp = tempfile::tempdir()?;
         let save = |p: &str, data: &[u8]| -> Result<()> {
             let path = tmp.path().join(p);
             fs::create_dir_all(path.parent().unwrap())?;
-            fs::write(path, data)?;
+            fs::write(&path, data)?;
+            if self.executable.contains(p) {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            }
             Ok(())
         };
         for (p, data, hidden) in &self.files {
@@ -184,9 +287,9 @@ impl Snapshot {
                 save(p, data)?;
             }
         }
-        save(&self.c.solution, numeric_json(point)?.as_bytes())?;
-        let mut command = tokio::process::Command::new(&self.c.evaluate[0]);
-        command.args(&self.c.evaluate[1..]);
+        save(&self.c.solution, candidate)?;
+        let mut command = tokio::process::Command::new(&argv[0]);
+        command.args(&argv[1..]);
         if holdout {
             command.arg(&self.c.confirmation.flag);
         }
@@ -194,6 +297,7 @@ impl Snapshot {
             .current_dir(tmp.path())
             .env_clear()
             .env("HOME", tmp.path())
+            .env("APTLLM_CHALLENGE", &self.name)
             .env("TMPDIR", tmp.path())
             .env("PATH", executable_path(&self.c.inputs)?)
             .stdin(Stdio::null())
@@ -212,23 +316,15 @@ impl Snapshot {
                 .take(1048577)
                 .read_to_end(&mut bytes)
                 .await?;
-            ensure!(bytes.len() <= 1048576, "Oversize evaluator output");
-            ensure!(
-                child.wait().await?.success(),
-                "Evaluator failed: {}",
-                self.c.evaluate[0]
-            );
-            Ok::<_, anyhow::Error>(())
+            ensure!(bytes.len() <= 1048576, "Oversize command output");
+            let status = child.wait().await?;
+            ensure!(status.code().is_some(), "Command interrupted");
+            Ok::<_, anyhow::Error>(status.success())
         };
-        timeout(Duration::from_millis(self.c.timeout_ms), task)
+        let ok = timeout(Duration::from_millis(self.c.timeout_ms), task)
             .await
-            .context("Evaluator timeout")??;
-        let data: Value = serde_json::from_slice(&bytes)?;
-        let score = data["score"].as_f64().context("Expected a finite score")?;
-        if !score.is_finite() {
-            bail!("Nonfinite score")
-        }
-        Ok((score, data["metrics"].clone()))
+            .context("Command timeout")??;
+        Ok((ok, bytes))
     }
 }
 

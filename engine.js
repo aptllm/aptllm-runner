@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
+import { checkContract } from "./contract.js";
 
 export const hash = (text) => createHash("sha256").update(text).digest("hex");
 export function check(value, message) {
@@ -36,6 +37,8 @@ export function fingerprint(c, files) {
   const h = createHash("sha256").update(
     JSON.stringify([c.solution, c.evaluate, c.direction, c.metric]),
   );
+  if (c.validate !== undefined)
+    h.update(JSON.stringify({ validate: c.validate }));
   if (c.subjects)
     h.update(
       JSON.stringify({
@@ -77,14 +80,15 @@ export function load(root, challenge) {
   );
   const head = () => git("rev-parse", "HEAD").toString().trim();
   const revision = head();
+  const executable = new Set();
   function read(file, sha = revision) {
     check(/^[0-9a-f]{40}$/.test(sha), "Invalid revision");
+    const entry = git("ls-tree", sha, "--", path(file)).toString();
     check(
-      /^100(644|755) blob /.test(
-        git("ls-tree", sha, "--", path(file)).toString(),
-      ),
+      /^100(644|755) blob /.test(entry),
       "Expected tracked regular file: " + file,
     );
+    if (sha === revision && entry.startsWith("100755 ")) executable.add(file);
     return git("cat-file", "blob", sha + ":" + file);
   }
   const c = JSON.parse(
@@ -94,32 +98,36 @@ export function load(root, challenge) {
         : "challenges/" + challenge + "/aptllm.json",
     ),
   );
-  check(
-    ["min", "max"].includes(c.direction) &&
-      Number.isSafeInteger(c.timeoutMs) &&
-      c.timeoutMs > 0,
-    "Invalid evaluation policy",
-  );
-  check(!c.seeds, "Repeated-seed scoring is unsupported");
+  checkContract(c, challenge);
   const proposals = c.proposalInputs ?? [];
   const all = [c.solution, ...c.inputs, ...proposals];
   check(
-    all.length === new Set(all).size && all.length <= 129,
+    all.length === new Set(all.map((p) => path(p).toLowerCase())).size &&
+      all.length <= 129,
     "Duplicate paths or too many inputs",
   );
   const files = new Map(all.map((p) => [p, read(p)]));
+  const original = files.get(c.solution);
+  check(
+    original.length <= 262144 &&
+      !original.includes(0) &&
+      Buffer.from(original.toString()).equals(original),
+    "Expected a UTF-8 solution up to 256 KiB",
+  );
   check(
     [...files.values()].reduce((n, b) => n + b.length, 0) <= 8388608,
     "Inputs exceed 8 MiB",
   );
   return {
     c,
+    challenge,
+    executable,
     files,
     read,
     head,
     revision,
     benchmark: fingerprint(c, files),
-    original: files.get(c.solution).toString(),
+    original: original.toString(),
   };
 }
 export function score(c, data) {
@@ -177,32 +185,51 @@ function evaluatorPath(c) {
   return process.env.PATH;
 }
 export function command(snapshot, candidate, deadline, prompt) {
+  if (!prompt && snapshot.c.validate) {
+    try {
+      staged(snapshot, candidate, deadline, undefined, true);
+    } catch {
+      throw Error("Validation failed or timed out. Score withheld.");
+    }
+  }
+  return staged(snapshot, candidate, deadline, prompt, false);
+}
+
+// A validator may modify its copy. The evaluator always sees the same original
+// bytes in a fresh directory, with the same remaining campaign deadline.
+function staged(snapshot, candidate, deadline, prompt, validating) {
   const { c, files } = snapshot;
   const dir = mkdtempSync(join(tmpdir(), "aptllm-"));
   try {
     for (const p of [
       c.solution,
-      ...c.inputs,
+      ...(validating ? (snapshot.validationInputs ?? c.inputs) : c.inputs),
       ...(prompt ? (c.proposalInputs ?? []) : []),
     ]) {
       const dest = join(dir, p);
       mkdirSync(dirname(dest), { recursive: true });
       writeFileSync(dest, p === c.solution ? candidate : files.get(p), {
         flag: "wx",
+        mode: snapshot.executable?.has(p) ? 0o700 : 0o600,
       });
     }
-    const [program, ...args] = prompt ? c.propose : c.evaluate;
-    const timeout = Math.floor(
-      Math.min(c.timeoutMs, deadline - performance.now()),
-    );
-    check(timeout > 0, "Time budget exhausted");
+    const [program, ...args] = validating
+      ? c.validate
+      : prompt
+        ? c.propose
+        : c.evaluate;
     const env = {
       PATH: evaluatorPath(c),
+      APTLLM_CHALLENGE: snapshot.challenge ?? "default",
       HOME: dir,
       TMPDIR: dir,
       LANG: "C",
       ...(process.env.PMETAL_BIN ? { PMETAL_BIN: process.env.PMETAL_BIN } : {}),
     };
+    const timeout = Math.floor(
+      Math.min(c.timeoutMs, deadline - performance.now()),
+    );
+    check(timeout > 0, "Time budget exhausted");
     const output = execFileSync(program, args, {
       cwd: dir,
       env,
@@ -212,7 +239,8 @@ export function command(snapshot, candidate, deadline, prompt) {
       input: prompt ? JSON.stringify(prompt) : "",
       stdio: ["pipe", "pipe", "pipe"],
     });
-    return JSON.parse(output);
+    check(performance.now() <= deadline, "Time budget exhausted");
+    if (!validating) return JSON.parse(output);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

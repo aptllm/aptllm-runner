@@ -29,6 +29,14 @@ function policy(root, name) {
 }
 
 function measure(config, confirm) {
+  // This receipt is specific to this repository's six simple policies. Never
+  // turn an unsupported gate or result profile into a passing PR check.
+  for (const field of ["validate", "tests", "criteria", "seeds", "receiptSchema", "subjects", "volunteer"]) {
+    if (Object.hasOwn(config, field)) throw Error("Unsupported policy field " + field + ". Use aptllm compare.");
+  }
+  if (!Array.isArray(config.evaluate) || !Array.isArray(config.inputs) ||
+    (config.status !== undefined && config.status !== "open"))
+    throw Error("Unsupported policy profile. Use aptllm compare.");
   const [exe, ...args] = config.evaluate;
   if (confirm) args.push(config.confirmation.flag);
   const result = JSON.parse(execFileSync(exe, args, { timeout: 30000 }));

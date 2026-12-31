@@ -367,6 +367,10 @@ async fn evaluate_job(
     .await
     .context("Assignment timed out")??;
     ensure!(review["proposals"] != 0, "Grid exhausted");
+    ensure!(
+        review["validProposals"] != 0,
+        "No proposal passed validation"
+    );
     let mut result = json!({"state":"completed","baseline":review["baseline"],"best":review["best"],"evaluations":review["evaluations"],"elapsedMs":start.elapsed().as_millis()});
     if numeric {
         let weights = match review["winner"].as_u64() {

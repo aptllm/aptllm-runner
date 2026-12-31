@@ -1,0 +1,292 @@
+import { expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { command, experiment, hash, journal, load } from "./engine.js";
+import { campaign, draft } from "./review.js";
+import { pack, verify } from "./adapters.js";
+
+const binary = process.env.APTLLM_NATIVE_BIN;
+const limits = { scope: "gate", task: "reduce", evaluations: 5, seconds: 15 };
+function fixture(run) {
+  const repo = mkdtempSync(join(tmpdir(), "aptllm-validation-"));
+  const options = { cwd: repo, stdio: "pipe", timeout: 30000 };
+  const git = (...args) => execFileSync("git", args, options);
+  const write = (name, body) => writeFileSync(join(repo, name), body);
+  const manifest = {
+    title: "Workers",
+    metric: "workers",
+    solution: "workers.json",
+    direction: "min",
+    inputs: ["score.js", "check.js"],
+    evaluate: ["bun", "--no-env-file", "score.js"],
+    validate: ["bun", "--no-env-file", "check.js"],
+    timeoutMs: 3000,
+    proposalInputs: ["try.js"],
+    propose: ["bun", "--no-env-file", "try.js"],
+    bounds: [[1, 3, 1]],
+    confirmation: { flag: "--confirm" },
+  };
+  function commit(changes = {}) {
+    write(
+      "challenges/gate/aptllm.json",
+      JSON.stringify({ ...manifest, ...changes }),
+    );
+    git("add", "challenges", "workers.json", "score.js", "check.js", "try.js");
+    git(
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit",
+      "-qm",
+      "Gate",
+    );
+  }
+  const native = (...args) =>
+    JSON.parse(execFileSync(binary, ["--challenge", "gate", ...args], options));
+  try {
+    git("init", "-q");
+    mkdirSync(join(repo, "challenges/gate"), { recursive: true });
+    write("workers.json", "[3]");
+    write(
+      "score.js",
+      'console.log(JSON.stringify({score:(await Bun.file("workers.json").json())[0]}))',
+    );
+    write(
+      "check.js",
+      'if((await Bun.file("workers.json").json())[0]<2)process.exit(1)',
+    );
+    write(
+      "try.js",
+      'const {attempt}=await Bun.stdin.json();console.log(JSON.stringify({candidate:attempt===1?"[1]":"[2]",hypothesis:"fewer workers"}))',
+    );
+    commit();
+    run({ repo, commit, write, native, git, manifest });
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+}
+
+// aptllm --challenge gate check, with the exact file bytes above.
+const fingerprint =
+  "cc8d1f1388674e84405f7bf4b6fc84e12249a8076a470a142c96c751940344ab";
+const unvalidated =
+  "0cd751b679498540bb625fc84ab1a12211a1ed647133672bf743b259eadf898d";
+test("validation participates in the CLI identity and gates every scored attempt", () => {
+  fixture(({ repo, commit, manifest, git }) => {
+    const snap = load(repo, "gate");
+    const db = journal(":memory:");
+    try {
+      const result = campaign(snap, db, limits);
+      const [base, invalid, good] = db.history(limits.scope);
+      expect([base.score, invalid.score, good.score]).toEqual([3, null, 2]);
+      expect(invalid.accepted).toBe(false);
+      expect(invalid.error).toMatch(/validation/i);
+      expect(result.validProposals).toBe(1);
+      expect(result.review.state).toBe("passed");
+      expect(result.review.benchmark).toBe(fingerprint);
+      expect(result.review.candidate.score).toBe(2);
+      expect(() => pack(invalid, snap, "gate")).toThrow();
+      expect(() =>
+        experiment(snap, db, { ...limits, from: invalid, evaluations: 1 }),
+      ).toThrow(/validation/i);
+      const packet = pack(good, snap, "gate");
+      expect(verify(packet, snap, "gate", 5).matched).toBe(true);
+      expect(() =>
+        verify(
+          { ...packet, candidate: "[1]", digest: hash("[1]"), score: 1 },
+          snap,
+          "gate",
+          5,
+        ),
+      ).toThrow(/validation/i);
+      const out = join(repo, "review");
+      draft(snap, db, limits.scope, good.id, out, 10);
+      git("apply", "--check", join(out, "candidate.patch"));
+      // Pre-validation reviews and even a mislabelled passing decision must fail closed.
+      for (const benchmark of [unvalidated, fingerprint]) {
+        const id = crypto.randomUUID();
+        db.save({ ...invalid, id, score: 1 });
+        db.review({
+          ...result.review,
+          benchmark,
+          winner: id,
+          digest: invalid.digest,
+          candidate: { score: 1, metrics: {} },
+          development: { baseline: 3, best: 1 },
+        });
+        const dest = join(repo, id);
+        expect(() => draft(snap, db, limits.scope, id, dest, 10)).toThrow();
+        expect(existsSync(dest)).toBe(false);
+      }
+      commit({ validate: [...manifest.validate, "--strict"] });
+      expect(load(repo, "gate").benchmark).not.toBe(fingerprint);
+      commit({ validate: undefined });
+      expect(load(repo, "gate").benchmark).toBe(unvalidated);
+    } finally {
+      db.close();
+    }
+  });
+}, 30000);
+
+test.if(!!binary)(
+  "native invalid attempts consume budget but cannot lead, pack or redraft",
+  () => {
+    fixture(({ repo, native, commit, manifest, git }) => {
+      const search = () => native("--offline", "--evaluations", "5");
+      const review = search();
+      expect(review.best).toBe(2);
+      expect(review.state).toBe("passed");
+      expect(review.evaluations).toBe(5);
+      expect(review.confirmation.score).toBe(2);
+      const history = JSON.parse(readFileSync(review.journal));
+      expect(history.trials.map((t) => t.score)).toEqual([2, null]);
+      expect(history.trials[1].error).toMatch(/validation/i);
+      const valid = native("--pack", "1");
+      expect(valid.benchmark).toBe(fingerprint);
+      expect(verify(valid, load(repo, "gate"), "gate", 5).matched).toBe(true);
+      const redraft = (n) =>
+        native("--redraft", String(n), "--draft-seconds", "10");
+      const ready = redraft(1);
+      git("apply", "--check", join(ready.out, "candidate.patch"));
+      expect(() => redraft(2)).toThrow();
+      expect(() => native("--pack", "2")).toThrow();
+      // A saved, passing candidate must still pass the command on replay.
+      history.trials[1].score = 1;
+      history.reviews[0] = {
+        ...review,
+        best: 1,
+        candidate: [1],
+        winner: 2,
+        confirmation: { ...review.confirmation, score: 1 },
+      };
+      writeFileSync(review.journal, JSON.stringify(history));
+      expect(() => redraft(2)).toThrow(/validation/i);
+      delete history.settings.benchmark;
+      writeFileSync(review.journal, JSON.stringify(history));
+      expect(() => native("--pack", "1")).toThrow();
+      expect(() => redraft(1)).toThrow();
+      expect(() => search()).toThrow();
+      commit({ validate: [...manifest.validate, "--strict"] });
+      search();
+      const changed = native("--pack", "1");
+      expect(changed.benchmark).not.toBe(fingerprint);
+      expect(changed.benchmark).toBe(load(repo, "gate").benchmark);
+    });
+  },
+  30000,
+);
+
+test("malformed and unsupported contracts stop before search", () => {
+  fixture(({ repo, commit, native, manifest }) => {
+    for (const unsupported of [
+      { validate: null },
+      { validate: [] },
+      { validate: [" "] },
+      { validate: "test" },
+      { validate: ["bun", 1] },
+      { tests: ["test"] },
+      { seeds: [1, 2] },
+      { evaluate: { command: manifest.evaluate, editable: ["second.js"] } },
+      { inputs: { shared: "list.json" } },
+      { status: "guard" },
+      { volunteer: { kind: "linear-ranking-v1", cases: "data" } },
+    ]) {
+      commit(unsupported);
+      expect(() => load(repo, "gate")).toThrow();
+      if (binary)
+        expect(() => native("--offline", "--evaluations", "5")).toThrow();
+    }
+    expect(existsSync(join(repo, ".aptllm"))).toBe(false);
+  });
+}, 30000);
+
+test("validation uses original bytes, fresh staging and the challenge name on every split", () => {
+  fixture(({ repo, commit, write, native }) => {
+    write(
+      "check.js",
+      [
+        'if (process.env.APTLLM_CHALLENGE !== "gate" || process.env.APTLLM_TOKEN) process.exit(1);',
+        'if (await Bun.file("try.js").exists() || await Bun.file("challenges/gate/secret").exists()) process.exit(1);',
+        'const raw = await Bun.file("workers.json").text();',
+        'if (raw === "[3]" || raw === "[1]") process.exit(1);',
+        'await Bun.write("workers.json", "[0]");',
+        'console.log("validation stdout need not be JSON");',
+      ].join("\n"),
+    );
+    write("workers.json", "[ 3 ]\n");
+    write("challenges/gate/secret", "private");
+    commit({
+      confirmation: { flag: "--confirm", inputs: ["challenges/gate/secret"] },
+    });
+    const snap = load(repo, "gate");
+    const db = journal(":memory:");
+    try {
+      expect(campaign(snap, db, limits).review.candidate.score).toBe(2);
+      if (binary)
+        expect(
+          native("--offline", "--evaluations", "5").confirmation.score,
+        ).toBe(2);
+      write("workers.json", "[1]");
+      commit();
+      expect(() =>
+        command(load(repo, "gate"), "[1]", performance.now() + 3000),
+      ).toThrow(/validation/i);
+      if (binary)
+        expect(() => native("--offline", "--evaluations", "5")).toThrow(
+          /validation/i,
+        );
+    } finally {
+      db.close();
+    }
+  });
+}, 30000);
+
+test("a hanging or missing validator cannot turn into a baseline or score", () => {
+  fixture(({ repo, commit, native }) => {
+    for (const validate of [
+      ["missing-validator"],
+      ["bun", "--no-env-file", "-e", "await Bun.sleep(5000)"],
+    ]) {
+      commit({ validate, timeoutMs: 200 });
+      const s = load(repo, "gate");
+      expect(() => command(s, "[3]", performance.now() + 2000)).toThrow(
+        /validation/i,
+      );
+      if (binary)
+        expect(() => native("--offline", "--evaluations", "5")).toThrow(
+          /validation/i,
+        );
+    }
+  });
+}, 15000);
+
+test("the repository-only policy receipt refuses contracts it cannot measure", () => {
+  fixture(({ repo, write, manifest }) => {
+    write(
+      "challenges/gate/aptllm.json",
+      JSON.stringify({ ...manifest, solution: "challenges/gate/policy.json" }),
+    );
+    write("challenges/gate/policy.json", "[1]");
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [
+          "--no-env-file",
+          join(import.meta.dir, "scripts/policy-review.js"),
+          ".",
+        ],
+        { cwd: repo, stdio: "pipe", timeout: 5000 },
+      ),
+    ).toThrow(/Unsupported.*validate/);
+  });
+});

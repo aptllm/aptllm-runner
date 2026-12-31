@@ -121,7 +121,9 @@ impl Grid {
 #[derive(Serialize, Deserialize)]
 struct Trial {
     point: Point,
-    score: f64,
+    score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
     parent: usize,
     options: Vec<Point>,
     choice: usize,
@@ -135,6 +137,22 @@ struct Journal {
     settings: Value,
     trials: Vec<Trial>,
     reviews: Vec<Value>,
+}
+impl Journal {
+    fn bind(&mut self, snap: &Snapshot) -> Result<()> {
+        let benchmark = snap.fingerprint()?;
+        // Legacy journals are safe to resume only if the old runner enforced
+        // every scoring rule in this exact committed challenge.
+        if self.settings.get("benchmark").is_none() && snap.c.validate.is_none() {
+            ensure!(self.settings.is_object(), "Invalid journal settings");
+            self.settings["benchmark"] = json!(benchmark);
+        }
+        ensure!(
+            self.settings["benchmark"] == benchmark,
+            "Journal predates validation or uses different rules. Start a new --series."
+        );
+        Ok(())
+    }
 }
 fn save(path: &Path, state: &impl Serialize) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
@@ -194,7 +212,8 @@ async fn run(args: Args) -> Result<()> {
         .context("A native search is active for this challenge")?;
     let path = dir.join(format!("{}.json", args.series));
     if let Some(index) = args.pack.or(args.redraft) {
-        let state: Journal = serde_json::from_reader(File::open(&path)?)?;
+        let mut state: Journal = serde_json::from_reader(File::open(&path)?)?;
+        state.bind(&snap)?;
         ensure!(
             state.settings["revision"] == snap.revision
                 && state.settings["challenge"] == args.challenge,
@@ -206,6 +225,9 @@ async fn run(args: Args) -> Result<()> {
             .trials
             .get(index.get() - 1)
             .context("Unknown attempt")?;
+        let score = trial
+            .score
+            .context("Attempt failed validation. No score available.")?;
         ensure!(
             trial.point.len() == maxima.len()
                 && trial.point.iter().zip(maxima).all(|(&v, hi)| v <= hi),
@@ -221,7 +243,7 @@ async fn run(args: Args) -> Result<()> {
             ensure!(
                 serde_json::from_value::<Vec<f64>>(review["candidate"].clone())?
                     == grid.decode(&trial.point)
-                    && review["best"].as_f64() == Some(trial.score),
+                    && review["best"].as_f64() == Some(score),
                 "Trial does not match review"
             );
             if args.hosted.workspace.is_some() {
@@ -236,6 +258,12 @@ async fn run(args: Args) -> Result<()> {
                 );
             }
             return session::draft(&args, &root, &snap, &path, &state, review).await;
+        }
+        if c.validate.is_some() {
+            ensure!(
+                snap.measure(&grid.decode(&trial.point), false).await?.0 == score,
+                "Replay changed"
+            );
         }
         let digest = hex::encode(Sha256::digest(candidate.as_bytes()));
         println!(
@@ -284,6 +312,7 @@ async fn run(args: Args) -> Result<()> {
         );
     }
     let mut settings = json!({"revision":snap.revision,"challenge":args.challenge,"model":args.model,"bounds":grid.0,"policy":policy,"direction":c.direction,"version":env!("CARGO_PKG_VERSION")});
+    settings["benchmark"] = json!(snap.fingerprint()?);
     if let Some(config) = adaptive {
         settings["policy"] = json!({"adaptive":config});
     }
@@ -291,7 +320,8 @@ async fn run(args: Args) -> Result<()> {
         settings["campaign"] = json!({"evaluations":args.evaluations,"seconds":args.seconds,"draft":args.draft_seconds});
     }
     let state: Journal = if path.try_exists()? {
-        let data: Journal = serde_json::from_reader(File::open(&path)?)?;
+        let mut data: Journal = serde_json::from_reader(File::open(&path)?)?;
+        data.bind(&snap)?;
         ensure!(
             data.settings == settings,
             "Use a fresh --series for different search settings"
@@ -369,7 +399,7 @@ impl Worker {
         };
         let mut seen: HashSet<_> = state.trials.iter().map(|r| r.point.clone()).collect();
         seen.insert(start.clone());
-        let (baseline, _) = snap.measure(&snap.original, false).await?;
+        let (baseline, _) = snap.baseline(false).await?;
         let begin = state.trials.len();
         let mut parent = start.clone();
         let mut parent_id = 0;
@@ -384,10 +414,11 @@ impl Worker {
             if !eligible(&t.point) {
                 continue;
             }
-            let improved = better(&c.direction, t.score, leader);
+            let Some(score) = t.score else { continue };
+            let improved = better(&c.direction, score, leader);
             progress.observe(improved);
             if improved {
-                leader = t.score;
+                leader = score;
                 parent = t.point.clone();
                 parent_id = i + 1;
             }
@@ -423,7 +454,7 @@ impl Worker {
                     .trials
                     .iter()
                     .rev()
-                    .filter(|t| eligible(&t.point))
+                    .filter(|t| t.score.is_some() && eligible(&t.point))
                     .take(16)
                     .map(|r| json!([r.point, r.score]))
                     .collect();
@@ -445,16 +476,24 @@ impl Worker {
                 grid.encode(&values)? == point,
                 "Unrepresentable grid coordinate"
             );
-            let (score, _) = snap.measure(&values, false).await?;
+            let score = snap.proposal(&values).await?;
             state.trials.push(Trial {
                 point: point.clone(),
                 score,
+                error: score
+                    .is_none()
+                    .then(|| "Validation failed. Score withheld.".to_owned()),
                 parent: parent_id,
                 choice,
                 policy: Some(active),
                 options,
             });
             let index = state.trials.len();
+            let Some(score) = score else {
+                save(path, state)?;
+                eprintln!("attempt {index}   validation failed, score withheld");
+                continue;
+            };
             let improved = better(&c.direction, score, leader);
             progress.observe(improved);
             if improved {
@@ -470,13 +509,21 @@ impl Worker {
             eprintln!("attempt {index}   score {score:.6}   best this run {best:.6}");
         }
         let mut review = json!({"state":"no-gain","baseline":baseline,"best":best,"winner":winner,"start":begin,"proposals":state.trials.len()-begin,"journal":path});
+        let valid = state.trials[begin..]
+            .iter()
+            .filter(|t| t.score.is_some())
+            .count();
+        review["validProposals"] = json!(valid);
+        if valid == 0 && state.trials.len() > begin {
+            review["state"] = json!("no-valid-proposals");
+        }
         if let Some(id) = assignment {
             review["assignment"] = json!(id);
             review["axis"] = json!(axis);
         }
         if let Some(i) = winner {
             let values = grid.decode(&state.trials[i - 1].point);
-            let (reference, a) = snap.measure(&snap.original, true).await?;
+            let (reference, a) = snap.baseline(true).await?;
             let (confirmation, b) = snap.measure(&values, true).await?;
             let failed = regressions(&c.confirmation.guards, &a, &b)?;
             let decision = if !failed.is_empty() || better(&c.direction, reference, confirmation) {
