@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { check, command, experiment, hash, score } from "./engine.js";
+import { checkConfirmation } from "./contract.js";
 
 function better(direction, a, b) {
   return direction === "max" ? a > b : a < b;
@@ -10,11 +11,8 @@ function better(direction, a, b) {
 
 // Extra files are loaded from the same commit only for the confirmation process.
 export function prepare(snapshot) {
+  checkConfirmation(snapshot.c);
   const rule = snapshot.c.confirmation;
-  check(
-    rule && ["--confirmation", "--confirm"].includes(rule.flag),
-    "Missing confirmation protocol",
-  );
   const inputs = rule.inputs ?? [];
   check(
     Array.isArray(inputs) && inputs.length <= 16,

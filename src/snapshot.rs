@@ -236,6 +236,13 @@ impl Snapshot {
             matches!(c.confirmation.flag.as_str(), "--confirm" | "--confirmation"),
             "Invalid confirmation flag"
         );
+        // Check before opening a journal, including for resumed searches and redrafts.
+        ensure!(
+            !c.evaluate
+                .iter()
+                .any(|arg| matches!(arg.split('=').next(), Some("--confirm" | "--confirmation"))),
+            "Reserve confirmation for the selected candidate. Remove --confirm and --confirmation from evaluate."
+        );
         for g in &c.confirmation.guards {
             ensure!(
                 matches!(g.direction.as_str(), "min" | "max") && g.tolerance >= 0.,

@@ -96,6 +96,17 @@ function volunteer(v) {
   );
 }
 
+// Check at load time, before any scored call or saved work. A selected
+// candidate gets exactly one phase switch when prepare builds its evaluator.
+export function checkConfirmation(c) {
+  if (!["--confirm", "--confirmation"].includes(c.confirmation?.flag))
+    throw Error("Missing confirmation protocol or unsupported flag");
+  if (c.evaluate.some((arg) => /^--confirm(?:ation)?(?:=|$)/.test(arg)))
+    throw Error(
+      "Reserve confirmation for the selected candidate. Remove --confirm and --confirmation from evaluate.",
+    );
+}
+
 export function checkContract(c, name) {
   const require = (ok, field) => {
     if (!ok)
@@ -125,6 +136,7 @@ export function checkContract(c, name) {
   require(c.seeds === undefined, "repeated seeds");
   require(Array.isArray(c.inputs) && c.inputs.length <= 64, "inputs");
   require(argv(c.evaluate), "evaluate command or execution profile");
+  if (c.confirmation !== undefined) checkConfirmation(c);
   require(c.validate === undefined ||
     (argv(c.validate) && c.volunteer === undefined), "validate command");
   require(c.propose === undefined || argv(c.propose), "propose command");

@@ -85,6 +85,10 @@ For a numeric policy you are prepared to disclose, add `--include-points` to tha
 
 Use the current runner for challenges with a validation command. Earlier versions could skip it. Both workers run each check on a fresh copy of the same candidate and fixed inputs before scoring. Invalid attempts consume budget and receive no score. Changing the command changes the benchmark fingerprint. Validation never sees proposal-only or extra confirmation files. An old unvalidated journal cannot be relabelled as validated. Use a fresh native `--series` and repeat the search. Before proposing a patch, verify the final diff with `aptllm --challenge NAME compare --base HEAD`, test the production caller and run the owning package's normal checks.
 
+For paired work, put `--confirm` or `--confirmation` in `confirmation.flag`. Leave both switches out of `evaluate`, including forms such as `--confirm=true`. Each worker checks the committed command before opening a journal, including on resume, replay and redraft. If a previous campaign used the confirmation data during search, correct the manifest, commit it and start again with fresh held-out data.
+
+Test your evaluator with distinguishable inputs. During search, assert that neither the flag nor any confirmation file is present. On confirmation, require the declared flag exactly once and use only the reserved data for that score. Include a broken candidate and a shortcut so a missing test cannot look like a gain. These checks cannot establish independent reproduction. The policy review script for this repository supports only tasks that need no extra confirmation files.
+
 ## Native autoresearch
 
 Use Rust 1.89 or later, Git and a trusted checkout on macOS or Linux. This build links the ConnectLLM 0.3.0 library directly. Local searches need no gateway, ledger key or hosted credential. Start LM Studio's local server on port 1234 with a loaded model. Substitute its exact ID. The three Rust self-benchmarks require Python 3 and rustc. Other evaluators may use Bun or a different runtime.

@@ -8,6 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { checkConfirmation } from "../contract.js";
 
 function policy(root, name) {
   let path = root;
@@ -37,6 +38,12 @@ function measure(config, confirm) {
   if (!Array.isArray(config.evaluate) || !Array.isArray(config.inputs) ||
     (config.status !== undefined && config.status !== "open"))
     throw Error("Unsupported policy profile. Use aptllm compare.");
+  checkConfirmation(config);
+  // This repository receipt measures in a checkout. It cannot withhold files
+  // during development the way the staged runner and CLI can.
+  const hidden = config.confirmation.inputs;
+  if (hidden !== undefined && (!Array.isArray(hidden) || hidden.length))
+    throw Error("Use aptllm compare for separate confirmation files.");
   const [exe, ...args] = config.evaluate;
   if (confirm) args.push(config.confirmation.flag);
   const result = JSON.parse(execFileSync(exe, args, { timeout: 30000 }));

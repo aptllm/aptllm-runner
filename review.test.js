@@ -201,3 +201,11 @@ test("paired scheduled jobs account for both checks, retain private evidence and
     store.close();
   }
 });
+
+test("a retained snapshot cannot add the confirmation switch twice or use both spellings", () => {
+  const snapshot = fixture();
+  const holdout = prepare(snapshot);
+  expect(() => prepare(holdout)).toThrow(/confirmation.*evaluate/i);
+  snapshot.c.evaluate.push("--confirmation");
+  expect(() => prepare(snapshot)).toThrow(/confirmation.*evaluate/i);
+});

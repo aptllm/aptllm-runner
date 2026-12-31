@@ -383,3 +383,163 @@ test("the repository-only policy receipt refuses contracts it cannot measure", (
     ).toThrow(/Unsupported.*validate/);
   });
 });
+
+const flags = ["--confirm", "--confirmation"];
+for (const worker of ["bun", "native"]) {
+  test.if(worker === "bun" || !!binary)(
+    worker +
+      " rejects reserved confirmation arguments before creating or resuming work",
+    () => {
+      fixture(({ repo, native, manifest, commit }) => {
+        for (const flag of flags) {
+          for (const arg of [...flags, "--confirm=true", "--confirmation=1"]) {
+            commit({
+              evaluate: [...manifest.evaluate, arg],
+              confirmation: { flag },
+            });
+            const error = /confirmation.*evaluate/i;
+            if (worker === "bun") {
+              expect(() => load(repo, "gate")).toThrow(error);
+            } else {
+              expect(() => native("--offline", "--evaluations", "5")).toThrow(
+                error,
+              );
+            }
+            if (arg === flag) {
+              if (worker === "bun") {
+                const start = (...args) =>
+                  execFileSync(
+                    process.execPath,
+                    [
+                      "--no-env-file",
+                      join(import.meta.dir, "cli.js"),
+                      ...args,
+                      "--challenge",
+                      "gate",
+                    ],
+                    { cwd: repo, stdio: "pipe", timeout: 10000 },
+                  );
+                for (const args of [
+                  ["run", "--from", "1"],
+                  ["replay", "1"],
+                  ["verify", "packet"],
+                  ["draft", "1", "--out", "draft"],
+                ]) {
+                  expect(() => start(...args)).toThrow(error);
+                }
+              } else {
+                expect(() =>
+                  native("--redraft", "1", "--draft-seconds", "10"),
+                ).toThrow(error);
+                expect(() => native("--pack", "1")).toThrow(error);
+              }
+            }
+            expect(existsSync(join(repo, ".aptllm"))).toBe(false);
+          }
+        }
+      });
+    },
+    30000,
+  );
+}
+
+test("both flag spellings reach only the confirmation evaluator and appear exactly once", () => {
+  fixture(({ repo, write, manifest, native, commit, git }) => {
+    write("holdout.txt", "10");
+    git("add", "holdout.txt");
+    const isolated = `
+      if (await Bun.file("holdout.txt").exists() ||
+          process.argv.some(a => ["--confirm", "--confirmation"].includes(a))) process.exit(9);`;
+    write(
+      "check.js",
+      isolated +
+        '\nif ((await Bun.file("workers.json").json())[0] < 2) process.exit(1)',
+    );
+    write(
+      "try.js",
+      isolated +
+        `
+      const {attempt}=await Bun.stdin.json();
+      console.log(JSON.stringify({candidate:attempt===1?"[1]":"[2]",hypothesis:"fewer workers"}));`,
+    );
+    for (const flag of flags) {
+      write(
+        "score.js",
+        `
+        const hidden = Bun.file("holdout.txt");
+        const confirm = await hidden.exists();
+        const args = process.argv.slice(2);
+        if (args[0] !== "--confirm-size" || args.length !== (confirm ? 2 : 1) ||
+            (confirm && args[1] !== ${JSON.stringify(flag)})) process.exit(2);
+        const [workers] = await Bun.file("workers.json").json();
+        if (workers < 2) process.exit(3);
+        console.log(JSON.stringify({score:workers*(confirm ? Number(await hidden.text()) : 1)}));`,
+      );
+      commit({
+        evaluate: [...manifest.evaluate, "--confirm-size"],
+        confirmation: { flag, inputs: ["holdout.txt"] },
+      });
+      const store = journal(":memory:");
+      try {
+        const result = campaign(load(repo, "gate"), store, limits);
+        expect(result.review.state).toBe("passed");
+        expect([result.baseline, result.best]).toEqual([3, 2]);
+        expect([
+          result.review.baseline.score,
+          result.review.candidate.score,
+        ]).toEqual([30, 20]);
+        if (binary) {
+          const other = native("--offline", "--evaluations", "5");
+          expect(other.state).toBe("passed");
+          expect([
+            other.baseline,
+            other.best,
+            other.confirmation.score,
+          ]).toEqual([3, 2, 20]);
+          expect(other.confirmation.reference).toBe(30);
+          expect(native("--pack", String(other.winner)).benchmark).toBe(
+            result.review.benchmark,
+          );
+        }
+      } finally {
+        store.close();
+      }
+    }
+  });
+}, 30000);
+
+test("policy review rejects mixed phases and extra confirmation files before measuring", () => {
+  fixture(({ repo, write, manifest }) => {
+    write("challenges/gate/policy.json", "[1]");
+    write(
+      "score.js",
+      'await Bun.write("started","x");console.log(JSON.stringify({score:1}))',
+    );
+    for (const changes of [
+      { evaluate: [...manifest.evaluate, "--confirmation"] },
+      { confirmation: { flag: "--confirm", inputs: ["holdout.txt"] } },
+    ]) {
+      write(
+        "challenges/gate/aptllm.json",
+        JSON.stringify({
+          ...manifest,
+          validate: undefined,
+          solution: "challenges/gate/policy.json",
+          ...changes,
+        }),
+      );
+      expect(() =>
+        execFileSync(
+          process.execPath,
+          [
+            "--no-env-file",
+            join(import.meta.dir, "scripts/policy-review.js"),
+            ".",
+          ],
+          { cwd: repo, stdio: "pipe", timeout: 5000 },
+        ),
+      ).toThrow(/confirmation/i);
+      expect(existsSync(join(repo, "started"))).toBe(false);
+    }
+  });
+});
