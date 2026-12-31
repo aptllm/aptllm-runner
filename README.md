@@ -31,7 +31,55 @@ Record the score and benchmark fingerprint. Edit only [the example policy](chall
 python3 -I -B challenges/rust-adaptive/evaluate.py --confirm
 ```
 
-Open a policy-only pull request with both measurements and your hypothesis. CI compares the Action with the development evaluator. The separate policy review checks improvement on both splits and enforces confirmation guards.
+For these six tuning tasks, open a policy-only pull request with both measurements and your hypothesis. CI compares the Action with the development evaluator. The separate policy review checks improvement on both splits and enforces confirmation guards.
+
+## Try a different solver
+
+Start with a trusted, isolated checkout without credentials. With Bun 1.4.4 and Git you can compare two approaches to the same compression problem locally. No account, model or GPU is needed.
+
+```sh
+bun --no-env-file compare.js --challenge search --strategy ./solvers/sweep --evaluations 7 --seconds 20
+```
+
+Each method gets **seven evaluations and twenty seconds**, including the baseline and two reserved confirmation checks. The eight inner compression trials are part of the evaluator. A better development score can still lose on confirmation. The result distinguishes a confirmed improvement from the number of evaluations to find it and total run time. A missing or different baseline prevents ranking. Repeat noisy comparisons with `--runs 3`. The order alternates, and each method starts with an empty history on the same host. `--usd-per-hour RATE` estimates machine cost from elapsed time and a rate you supply. It never buys compute.
+
+For another project, use `--repo PATH --challenge NAME`. The default reference is its committed proposal command. Use `--against DIR` for a second solver. Each directory can be a separate Git checkout or a subdirectory within one. Inspect the programs and pin their revisions yourself. The runner reads committed files and uses the challenge's own rules for both sides. Each method runs locally and can access host resources.
+
+### Write a solver
+
+- For any editable text, put a literal argument array in the challenge's `propose` field and declare its files under `proposalInputs`. The command reads JSON from stdin with `parent.candidate`, `parent.score`, `attempt`, `history` and `campaign` containing the task, remaining evaluations and deadline. Return a single JSON object with the full candidate text in `candidate` and an explanation in `hypothesis`. Use `bun --no-env-file cli.js campaign --challenge NAME --evaluations 7 --seconds 20` on a challenge with a confirmation rule.
+- For a reusable numeric strategy, follow [the coordinate sweep](solvers/sweep/strategy.js) and [its policy](solvers/sweep/challenges/tuning/policy.json). Commit `strategy.js` and `challenges/tuning/policy.json` in the solver directory. Version 1 reads the original point, current parent, history of scored points, direction, attempt number, policy and bounds from stdin. Return a JSON object containing an in-bounds numeric array in `point` and a nonempty `hypothesis`. The sweep starts at the axis selected by its policy and varies one setting at a time. It eventually exhausts the grid.
+- To use a solver with `cli.js campaign`, pass `--strategy DIR`. Use the declared grid or supply `--bounds` as a JSON array of minimum, maximum and step triples. A method cannot change scoring rules by returning different commands. Model and strategy settings are optional and separate from measurement. Review any cost and data transfer before using them.
+
+### Keep and reproduce useful results
+
+`--json` includes the score trace, environment, estimated cost if supplied, solver revisions and local history IDs. The same result is kept under `.aptllm/comparisons/`. Use the project and winner IDs from a run with the same committed checkout.
+
+```sh
+bun --no-env-file cli.js history --challenge search --project PROJECT
+bun --no-env-file cli.js pack WINNER --challenge search --project PROJECT --out packet.json
+bun --no-env-file cli.js verify packet.json --challenge search --seconds 20
+```
+
+A packet contains the numeric candidate, development score and identities. Inspect before sharing it. Verification checks the bytes and measures the development score again on a trusted checkout. Confirmation, guard checks and project tests still need independent review.
+
+For a smaller research note, use `bun --no-env-file compare.js --review ID --lesson exploration` with the comparison filename without `.json`. Choose `exploration`, `refinement`, `efficiency` or `other` to describe your hypothesis. Previewing reads the saved results without executing any repository program. The Markdown includes revision, benchmark, budget, parent digest when available, scores and outcome, including failed confirmation. It omits candidate text, model details, paths, host details and free-form logs. Review those identifiers and add a conclusion in your own words before choosing to share. Nothing is posted automatically.
+
+## Choose an execution path
+
+| Requirement | [CLI](https://github.com/aptllm/aptllm-cli) | Bun runner | Native Rust worker |
+| --- | --- | --- | --- |
+| Source | Working tree or paired Git base | Committed root or named manifest | Committed named manifest |
+| Validate before measurement | Yes | Yes | Yes |
+| Solution | Single file or profile with several files | One text file | One numeric JSON array |
+| Profile, shared inputs or datasets | Yes | Use CLI | Use CLI |
+| Composite criteria | Yes | Yes | Use CLI |
+| Repeated seeds or guard status | Yes | Use CLI | Use CLI |
+| Search | External edits | Proposal command or numeric strategy | Numeric grid |
+| Confirmation | Check separately per project | Paired campaign | Required paired evaluation |
+| Review output | Markdown comparison | Local numeric JSON patch | Local numeric array patch |
+
+Use the current runner for challenges with a validation command. Earlier versions could skip it. Both workers run each check on a fresh copy of the same candidate and fixed inputs before scoring. Invalid attempts consume budget and receive no score. Changing the command changes the benchmark fingerprint. Validation never sees proposal-only or extra confirmation files. An old unvalidated journal cannot be relabelled as validated. Use a fresh native `--series` and repeat the search. Before proposing a patch, verify the final diff with `aptllm --challenge NAME compare --base HEAD`, test the production caller and run the owning package's normal checks.
 
 ## Native autoresearch
 

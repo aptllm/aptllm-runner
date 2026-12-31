@@ -1,7 +1,14 @@
 // Coordinate sweep over a bounded numeric grid. A policy selects the first
 // axis. No model, network, problem-specific objective or confirmation data.
-const { version, bounds, policy, parent, history, attempt } =
-  await Bun.stdin.json();
+const {
+  version,
+  bounds,
+  policy,
+  original: baseline,
+  parent,
+  history,
+  attempt,
+} = await Bun.stdin.json();
 if (
   version !== 1 ||
   !Number.isSafeInteger(attempt) ||
@@ -12,7 +19,7 @@ if (
   policy[0] >= bounds.length
 )
   throw Error("Choose a first axis inside this grid.");
-const anchor = history[0]?.point ?? parent;
+const anchor = baseline ?? history[0]?.point ?? parent;
 const seen = new Set([
   JSON.stringify(parent),
   ...history.map((r) => JSON.stringify(r.point)),

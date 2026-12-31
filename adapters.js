@@ -161,6 +161,7 @@ export function adapter(v, modelKey, snapshot) {
         });
       const input = {
         version: 1,
+        original: point(original),
         policy,
         bounds,
         attempt: prompt.attempt,
