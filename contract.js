@@ -7,6 +7,94 @@ const argv = (v) =>
   v.every((s) => typeof s === "string" && !s.includes("\0"));
 const direction = (s) => ["min", "max"].includes(s);
 const label = (s) => typeof s === "string" && /^[\w][\w./:@+-]{0,199}$/.test(s);
+const integral = (n) =>
+  Number.isFinite(n) && Math.abs(n - Math.round(n)) < 1e-6;
+const interval = (row) => {
+  if (!Array.isArray(row) || row.length !== 3 || !row.every(Number.isFinite))
+    return false;
+  const [lo, hi, step] = row;
+  const n = (hi - lo) / step;
+  return (
+    lo < hi &&
+    step > 0 &&
+    lo + step > lo &&
+    hi - step < hi &&
+    n >= 1 &&
+    n <= 1e8 &&
+    integral(n)
+  );
+};
+const onGrid = (v, [lo, hi, step]) =>
+  Number.isFinite(v) && v >= lo && v <= hi && integral((v - lo) / step);
+
+// A solver can choose a smaller search space. The allowed values still
+// come from the author, including the spacing between points.
+export function checkGrid(bounds, declared) {
+  if (
+    !Array.isArray(bounds) ||
+    !bounds.length ||
+    bounds.length > 64 ||
+    !bounds.every(interval)
+  )
+    throw Error("Declare a numeric grid or supply valid --bounds");
+  if (declared === undefined) return;
+  if (
+    !Array.isArray(declared) ||
+    declared.length !== bounds.length ||
+    !declared.every(interval) ||
+    !bounds.every(
+      ([lo, hi, step], i) =>
+        onGrid(lo, declared[i]) &&
+        onGrid(hi, declared[i]) &&
+        Math.round(step / declared[i][2]) >= 1 &&
+        integral(step / declared[i][2]),
+    )
+  )
+    throw Error("Search must stay on the declared challenge grid");
+}
+
+export function checkPoint(bounds, point) {
+  if (
+    !Array.isArray(point) ||
+    point.length !== bounds.length ||
+    !point.every((v, i) => onGrid(v, bounds[i]))
+  )
+    throw Error("Point outside the declared grid");
+}
+
+export function checkCandidate(snapshot, candidate) {
+  if (
+    typeof candidate !== "string" ||
+    candidate.includes("\0") ||
+    Buffer.byteLength(candidate) > 262144 ||
+    Buffer.from(candidate).toString() !== candidate
+  )
+    throw Error("Expected a UTF-8 solution up to 256 KiB");
+  const bounds = snapshot.c.bounds;
+  if (bounds === undefined) return;
+  const point = JSON.parse(candidate);
+  if (Array.isArray(point) !== Array.isArray(JSON.parse(snapshot.original)))
+    throw Error("Keep the original grid shape");
+  checkPoint(bounds, Array.isArray(point) ? point : [point]);
+}
+const text = (s) =>
+  typeof s === "string" && s.trim().length > 0 && s.trim().length <= 2000;
+
+function volunteer(v) {
+  const fields =
+    v?.kind === "source-ranking-v1"
+      ? ["corpus", "queries"]
+      : v?.kind === "linear-ranking-v1"
+        ? ["cases"]
+        : undefined;
+  return (
+    fields &&
+    fields.every((k) => typeof v[k] === "string") &&
+    (v.confirmation === undefined ||
+      (typeof v.confirmation === "string" && v.confirmation.length > 0)) &&
+    Object.keys(v).every((k) => ["kind", "confirmation", ...fields].includes(k))
+  );
+}
 
 export function checkContract(c, name) {
   const require = (ok, field) => {
@@ -22,6 +110,16 @@ export function checkContract(c, name) {
       );
   };
   require(c && typeof c === "object", "manifest");
+  if (c.bounds !== undefined) checkGrid(c.bounds);
+  require(text(c.title), "title");
+  require(c.objective === undefined ||
+    (typeof c.objective === "string" &&
+      c.objective.length <= 2000), "objective");
+  require(c.ideas === undefined ||
+    (Array.isArray(c.ideas) &&
+      c.ideas.length <= 32 &&
+      c.ideas.every(text)), "ideas");
+  require(c.volunteer === undefined || volunteer(c.volunteer), "volunteer");
   require(c.status === undefined || c.status === "open", "status");
   require(c.tests === undefined, "tests (use validate)");
   require(c.seeds === undefined, "repeated seeds");
@@ -36,9 +134,7 @@ export function checkContract(c, name) {
     Number.isSafeInteger(c.timeoutMs) &&
     c.timeoutMs > 0 &&
     c.timeoutMs <= 2147478647, "evaluation policy");
-  require(typeof c.metric === "string" &&
-    c.metric.trim() &&
-    c.metric.length <= 2000, "metric");
+  require(text(c.metric), "metric");
   c.metric = c.metric.trim();
   if (c.subjects !== undefined) {
     require(Array.isArray(c.subjects) &&

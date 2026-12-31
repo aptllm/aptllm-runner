@@ -12,6 +12,19 @@ const solver = join(import.meta.dir, "solvers/sweep");
 test("a committed strategy can be reused on a compatible challenge without modifying its rules", () => {
   const snapshot = load(import.meta.dir, "search");
   const strategy = adapter({ strategy: solver }, undefined, snapshot);
+  expect(() =>
+    adapter(
+      { strategy: solver, bounds: "[[1,11,1],[5,100,1],[0,80,1]]" },
+      undefined,
+      snapshot,
+    ),
+  ).toThrow(/grid/);
+  const narrowed = adapter(
+    { strategy: solver, bounds: "[[1,5,1],[5,65,5],[0,40,1]]" },
+    undefined,
+    snapshot,
+  );
+  expect(narrowed.description.bounds[1][2]).toBe(5);
   expect(strategy.description.revision).toBe(snapshot.revision);
   expect(strategy.description.digest).toMatch(/^[0-9a-f]{64}$/);
   const proposal = strategy.propose(

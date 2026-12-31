@@ -80,6 +80,7 @@ test.if(!!binary)(
       const subdir = join(repo, "challenges", "tiny");
       mkdirSync(subdir, { recursive: true });
       const manifest = {
+        title: "Tiny grid",
         direction: "max",
         metric: "gain",
         inputs: ["eval.js"],

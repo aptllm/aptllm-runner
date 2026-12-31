@@ -68,6 +68,51 @@ pub fn head(root: &Path) -> Result<String> {
             .to_owned(),
     )
 }
+fn valid_command(argv: &[String]) -> bool {
+    argv.first().is_some_and(|s| !s.trim().is_empty()) && argv.iter().all(|s| !s.contains('\0'))
+}
+
+// A numeric worker does not call a project proposer. It still must not
+// recommend a patch against a manifest that CLI measurement would reject.
+fn valid_metadata(raw: &Value) -> bool {
+    let text = |s: &str| (1..=2000).contains(&s.trim().encode_utf16().count());
+    raw["title"].as_str().is_some_and(text)
+        && raw
+            .get("objective")
+            .is_none_or(|v| v.as_str().is_some_and(|s| s.encode_utf16().count() <= 2000))
+        && raw.get("ideas").is_none_or(|v| {
+            v.as_array().is_some_and(|items| {
+                items.len() <= 32 && items.iter().all(|item| item.as_str().is_some_and(text))
+            })
+        })
+        && raw.get("propose").is_none_or(|v| {
+            serde_json::from_value::<Vec<String>>(v.clone()).is_ok_and(|args| valid_command(&args))
+        })
+        && raw.get("proposalInputs").is_none_or(|v| {
+            v.as_array().is_some_and(|files| {
+                files
+                    .iter()
+                    .all(|p| p.as_str().is_some_and(|s| validate(s).is_ok()))
+            })
+        })
+        && raw.get("volunteer").is_none_or(|v| {
+            let fields: &[&str] = match v["kind"].as_str() {
+                Some("source-ranking-v1") => &["corpus", "queries"],
+                Some("linear-ranking-v1") => &["cases"],
+                _ => return false,
+            };
+            fields.iter().all(|field| v[*field].is_string())
+                && v.get("confirmation")
+                    .is_none_or(|c| c.as_str().is_some_and(|s| !s.is_empty()))
+                && v.as_object().is_some_and(|o| {
+                    o.keys().all(|key| {
+                        matches!(key.as_str(), "kind" | "confirmation")
+                            || fields.contains(&key.as_str())
+                    })
+                })
+        })
+}
+
 fn validate(path: &str) -> Result<()> {
     ensure!(
         !path.is_empty()
@@ -123,7 +168,13 @@ impl Snapshot {
     pub fn load(root: &Path, name: &str) -> Result<Self> {
         validate(name)?;
         ensure!(
-            !name.contains('/') && git(root, &["rev-parse", "--show-prefix"])?.len() <= 1,
+            name != "default"
+                && name.len() <= 48
+                && !name.starts_with('-')
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && git(root, &["rev-parse", "--show-prefix"])?.len() <= 1,
             "Use a checkout root and one challenge name"
         );
         let revision = head(root)?;
@@ -146,10 +197,13 @@ impl Snapshot {
             ensure!(size <= 8_388_608, "Oversize input");
             git(root, &["cat-file", "blob", &spec])
         };
-        let raw: Value = serde_json::from_slice(&read(&format!("challenges/{name}/aptllm.json"))?)?;
+        let manifest = read(&format!("challenges/{name}/aptllm.json"))?;
+        ensure!(manifest.len() <= 1_048_576, "Manifest exceeds 1 MiB");
+        let raw: Value = serde_json::from_slice(&manifest)?;
         let help = format!(
             "Use aptllm --challenge {name} check and aptllm --challenge {name} compare --base HEAD"
         );
+        ensure!(valid_metadata(&raw), "Invalid challenge metadata. {help}");
         for key in ["criteria", "seeds", "receiptSchema", "subjects", "tests"] {
             ensure!(
                 raw.get(key).is_none(),
@@ -168,14 +222,10 @@ impl Snapshot {
         let mut c: Challenge = serde_json::from_value(raw)
             .with_context(|| format!("Invalid numeric challenge. {help}"))?;
         c.metric = c.metric.trim().into();
-        let valid_command = |argv: &Vec<String>| {
-            argv.first().is_some_and(|s| !s.trim().is_empty())
-                && argv.iter().all(|s| !s.contains('\0'))
-        };
         ensure!(
             matches!(c.direction.as_str(), "min" | "max")
                 && valid_command(&c.evaluate)
-                && c.validate.as_ref().is_none_or(valid_command)
+                && c.validate.as_deref().is_none_or(valid_command)
                 && (1..=2_147_478_647).contains(&c.timeout_ms)
                 && (1..=2000).contains(&c.metric.encode_utf16().count())
                 && c.inputs.len() <= 64
@@ -207,6 +257,12 @@ impl Snapshot {
                 );
                 let bytes = read(p)?;
                 total += bytes.len();
+                if !holdout {
+                    ensure!(
+                        bytes.len() <= 1_048_576 && total + manifest.len() <= 8_388_608,
+                        "Fixed inputs exceed 1 MiB per file or 8 MiB including the manifest"
+                    );
+                }
                 ensure!(total <= 8_388_608, "Input budget exceeded");
                 files.push((p.clone(), bytes, holdout));
             }
@@ -244,6 +300,10 @@ impl Snapshot {
     // Only a failed validation returns None. A missing program, timeout or
     // broken evaluator interrupts the run instead of ranking partial evidence.
     async fn checked(&self, candidate: &[u8], holdout: bool) -> Result<Option<(f64, Value)>> {
+        if let Some(declared) = &self.c.bounds {
+            crate::Grid(declared.clone())
+                .encode(&serde_json::from_slice::<Vec<f64>>(candidate)?)?;
+        }
         if let Some(argv) = &self.c.validate {
             let (ok, _) = self
                 .execute(candidate, argv, false)

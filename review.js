@@ -60,7 +60,7 @@ function measure(snapshot, candidate, deadline) {
     );
     metrics[metric] = data.metrics[metric];
   }
-  return { score: score(snapshot.c, data), metrics };
+  return { score: score(snapshot.c, data, snapshot.guards), metrics };
 }
 
 export function compare(direction, baseline, candidate, guards) {
@@ -162,6 +162,12 @@ export function draft(snapshot, store, scope, id, out, seconds) {
     e = store.decision(scope, id);
   check(
     e?.state === "passed" &&
+      e.winner === t.id &&
+      e.revision === t.revision &&
+      e.benchmark === t.benchmark &&
+      e.development?.best === t.score &&
+      Number.isFinite(t.score) &&
+      better(snapshot.c.direction, t.score, e.development.baseline) &&
       e.revision === snapshot.revision &&
       e.benchmark === snapshot.benchmark &&
       e.digest === hash(t.candidate) &&

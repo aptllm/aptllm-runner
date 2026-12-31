@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { checkContract } from "./contract.js";
+import { checkCandidate, checkContract } from "./contract.js";
 
 export const hash = (text) => createHash("sha256").update(text).digest("hex");
 export function check(value, message) {
@@ -91,13 +91,13 @@ export function load(root, challenge) {
     if (sha === revision && entry.startsWith("100755 ")) executable.add(file);
     return git("cat-file", "blob", sha + ":" + file);
   }
-  const c = JSON.parse(
-    read(
-      challenge === "default"
-        ? "aptllm.json"
-        : "challenges/" + challenge + "/aptllm.json",
-    ),
+  const manifest = read(
+    challenge === "default"
+      ? "aptllm.json"
+      : "challenges/" + challenge + "/aptllm.json",
   );
+  check(manifest.length <= 1048576, "Manifest exceeds 1 MiB");
+  const c = JSON.parse(manifest);
   checkContract(c, challenge);
   const proposals = c.proposalInputs ?? [];
   const all = [c.solution, ...c.inputs, ...proposals];
@@ -107,6 +107,12 @@ export function load(root, challenge) {
     "Duplicate paths or too many inputs",
   );
   const files = new Map(all.map((p) => [p, read(p)]));
+  check(
+    c.inputs.every((p) => files.get(p).length <= 1048576) &&
+      c.inputs.reduce((n, p) => n + files.get(p).length, manifest.length) <=
+        8388608,
+    "Fixed inputs exceed 1 MiB per file or 8 MiB including the manifest",
+  );
   const original = files.get(c.solution);
   check(
     original.length <= 262144 &&
@@ -118,7 +124,7 @@ export function load(root, challenge) {
     [...files.values()].reduce((n, b) => n + b.length, 0) <= 8388608,
     "Inputs exceed 8 MiB",
   );
-  return {
+  const snapshot = {
     c,
     challenge,
     executable,
@@ -129,11 +135,14 @@ export function load(root, challenge) {
     benchmark: fingerprint(c, files),
     original: original.toString(),
   };
+  checkCandidate(snapshot, snapshot.original);
+  return snapshot;
 }
-export function score(c, data) {
+export function score(c, data, guards = []) {
   if (c.receiptSchema)
     check(
       typeof data.receipt === "string" &&
+        Buffer.byteLength(data.receipt) <= 262144 &&
         JSON.parse(data.receipt).schema === c.receiptSchema,
       "Invalid receipt",
     );
@@ -142,6 +151,14 @@ export function score(c, data) {
     return data.score;
   }
   let total = 0;
+  const expected = new Set(c.criteria.map((x) => x.name));
+  for (const g of guards) expected.add(g.metric);
+  check(
+    data.metrics &&
+      Object.keys(data.metrics).length === expected.size &&
+      [...expected].every((name) => Object.hasOwn(data.metrics, name)),
+    "Metric mismatch",
+  );
   check(
     c.criteria.some((x) => x.weight > 0),
     "Missing scoring weight",
@@ -161,9 +178,10 @@ export function score(c, data) {
         (x.scale ?? 1) > 0,
       "Invalid criterion",
     );
-    total +=
-      (((x.direction === c.direction ? 1 : -1) * n) / (x.scale ?? 1)) *
-      x.weight;
+    if (x.weight)
+      total +=
+        (((x.direction === c.direction ? 1 : -1) * n) / (x.scale ?? 1)) *
+        x.weight;
   }
   check(Number.isFinite(total), "Invalid composite");
   return total;
@@ -185,6 +203,7 @@ function evaluatorPath(c) {
   return process.env.PATH;
 }
 export function command(snapshot, candidate, deadline, prompt) {
+  checkCandidate(snapshot, candidate);
   if (!prompt && snapshot.c.validate) {
     try {
       staged(snapshot, candidate, deadline, undefined, true);
@@ -405,10 +424,7 @@ export function experiment(snapshot, store, options) {
         if (typeof proposal.note === "string")
           trial.note = proposal.note.slice(0, 4000);
       }
-      check(
-        typeof candidate === "string" && Buffer.byteLength(candidate) <= 262144,
-        "Invalid candidate",
-      );
+      checkCandidate(snapshot, candidate);
       trial.candidate = candidate;
       trial.digest = hash(candidate);
       try {

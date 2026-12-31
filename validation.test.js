@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { command, experiment, hash, journal, load } from "./engine.js";
+import { command, experiment, hash, journal, load, score } from "./engine.js";
 import { campaign, draft } from "./review.js";
 import { pack, verify } from "./adapters.js";
 
@@ -200,6 +200,14 @@ test("malformed and unsupported contracts stop before search", () => {
       { inputs: { shared: "list.json" } },
       { status: "guard" },
       { volunteer: { kind: "linear-ranking-v1", cases: "data" } },
+      { title: undefined },
+      { title: " " },
+      { objective: 0 },
+      { ideas: [" "] },
+      { ideas: Array(33).fill("try fewer") },
+      { propose: [] },
+      { proposalInputs: [null] },
+      { volunteer: { kind: "unknown" }, validate: undefined },
     ]) {
       commit(unsupported);
       expect(() => load(repo, "gate")).toThrow();
@@ -209,6 +217,91 @@ test("malformed and unsupported contracts stop before search", () => {
     expect(existsSync(join(repo, ".aptllm"))).toBe(false);
   });
 }, 30000);
+
+test("a fixed input that exceeds the CLI limit cannot enter a campaign", () => {
+  fixture(({ repo, commit, write, native }) => {
+    write("score.js", " ".repeat(1048577));
+    commit();
+    expect(() => load(repo, "gate")).toThrow(/input/i);
+    if (binary)
+      expect(() => native("--offline", "--evaluations", "5")).toThrow(/input/i);
+    expect(existsSync(join(repo, ".aptllm"))).toBe(false);
+  });
+});
+
+test("a proposer or a saved artifact cannot expand the challenge grid", () => {
+  fixture(({ repo, write, commit, native }) => {
+    write(
+      "try.js",
+      'console.log(JSON.stringify({candidate:"[2.5]",hypothesis:"fractional workers"}))',
+    );
+    commit();
+    const snap = load(repo, "gate");
+    const db = journal(":memory:");
+    try {
+      expect(() => campaign(snap, db, limits)).toThrow(/No valid/);
+      expect(db.history(limits.scope)[1].score).toBeNull();
+      for (const candidate of ["[2.5]", "[4]", "2", "[3,1]", "[3]\0"]) {
+        expect(() =>
+          command(snap, candidate, performance.now() + 4000),
+        ).toThrow();
+      }
+      const bad = { candidate: "[2.5]", digest: hash("[2.5]"), score: 2.5 };
+      expect(() => pack(bad, snap, "gate")).toThrow(/grid/);
+      if (binary) {
+        expect(() =>
+          native("--offline", "--bounds", "[[1,4,0.5]]", "--evaluations", "5"),
+        ).toThrow(/grid/);
+        expect(
+          native(
+            "--offline",
+            "--series",
+            "subset",
+            "--bounds",
+            "[[2,3,1]]",
+            "--evaluations",
+            "5",
+          ).best,
+        ).toBe(2);
+      }
+    } finally {
+      db.close();
+    }
+  });
+}, 30000);
+
+test("only complete declared metrics and bounded receipts receive a score", () => {
+  const c = {
+    direction: "min",
+    receiptSchema: "bench-v1",
+    criteria: [
+      { name: "time", direction: "min", weight: 1 },
+      { name: "accuracy", direction: "max", weight: 0, min: 0.9 },
+    ],
+  };
+  const receipt = JSON.stringify({ schema: "bench-v1" });
+  const metrics = { time: 2, accuracy: 1 };
+  expect(score(c, { metrics, receipt })).toBe(2);
+  const extra = { metrics: { ...metrics, roundTrips: 3 }, receipt };
+  expect(() => score(c, extra)).toThrow(/mismatch/);
+  expect(score(c, extra, [{ metric: "roundTrips" }])).toBe(2);
+  expect(() =>
+    score(c, { metrics: { ...metrics, other: 3 }, receipt }),
+  ).toThrow();
+  expect(() => score(c, { metrics: { time: 2 }, receipt })).toThrow();
+  expect(() =>
+    score(c, { metrics: { ...metrics, accuracy: 0.8 }, receipt }),
+  ).toThrow();
+  expect(() =>
+    score(c, {
+      metrics,
+      receipt: JSON.stringify({
+        schema: "bench-v1",
+        other: "x".repeat(262144),
+      }),
+    }),
+  ).toThrow();
+});
 
 test("validation uses original bytes, fresh staging and the challenge name on every split", () => {
   fixture(({ repo, commit, write, native }) => {

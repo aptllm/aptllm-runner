@@ -75,6 +75,23 @@ struct Args {
 }
 struct Grid(Vec<[f64; 3]>);
 impl Grid {
+    fn checked_limits(&self, declared: Option<&[[f64; 3]]>) -> Result<Point> {
+        let maxima = self.limits()?;
+        if let Some(bounds) = declared {
+            let allowed = Grid(bounds.to_vec());
+            allowed.limits()?;
+            allowed.encode(&self.0.iter().map(|b| b[0]).collect::<Vec<_>>())?;
+            allowed.encode(&self.0.iter().map(|b| b[1]).collect::<Vec<_>>())?;
+            for (axis, outer) in self.0.iter().zip(bounds) {
+                let stride = axis[2] / outer[2];
+                ensure!(
+                    stride.round() >= 1.0 && (stride - stride.round()).abs() < 1e-6,
+                    "Search must stay on the declared challenge grid"
+                );
+            }
+        }
+        Ok(maxima)
+    }
     fn limits(&self) -> Result<Point> {
         ensure!((1..=64).contains(&self.0.len()), "Expected 1–64 dimensions");
         self.0
@@ -220,7 +237,8 @@ async fn run(args: Args) -> Result<()> {
             "Journal mismatch"
         );
         let grid = Grid(serde_json::from_value(state.settings["bounds"].clone())?);
-        let maxima = grid.limits()?;
+        let maxima = grid.checked_limits(c.bounds.as_deref())?;
+        grid.encode(&snap.original)?;
         let trial = state
             .trials
             .get(index.get() - 1)
@@ -277,7 +295,7 @@ async fn run(args: Args) -> Result<()> {
         None => c.bounds.clone().context("Specify --bounds")?,
     };
     let grid = Grid(bounds);
-    let maxima = grid.limits()?;
+    let maxima = grid.checked_limits(c.bounds.as_deref())?;
     let start = grid.encode(&snap.original)?;
     let axes = &args.hosted.idea_axes;
     ensure!(
