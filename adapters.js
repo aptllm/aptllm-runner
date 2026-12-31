@@ -57,15 +57,15 @@ export function adapter(v, modelKey, snapshot) {
       .toString()
       .trim();
   const revision = git("rev-parse", "HEAD");
-  check(
-    /^[0-9a-f]{40}$/.test(revision) && git("rev-parse", "--show-prefix") === "",
-    "Expected strategy checkout root",
-  );
-  const source = git("cat-file", "blob", revision + ":strategy.js");
+  check(/^[0-9a-f]{40}$/.test(revision), "Expected a committed strategy");
+  // Git's :./ form resolves from the selected directory within a pinned
+  // checkout, so a repository can ship more than one solver.
+  const source = git("cat-file", "blob", revision + ":./strategy.js");
   const policy = JSON.parse(
-    git("cat-file", "blob", revision + ":challenges/tuning/policy.json"),
+    git("cat-file", "blob", revision + ":./challenges/tuning/policy.json"),
   );
-  const bounds = JSON.parse(v.bounds);
+  const bounds =
+    v.bounds === undefined ? snapshot.c.bounds : JSON.parse(v.bounds);
   check(
     Array.isArray(bounds) &&
       bounds.length > 0 &&
@@ -81,7 +81,7 @@ export function adapter(v, modelKey, snapshot) {
           Math.abs((b[1] - b[0]) / b[2] - Math.round((b[1] - b[0]) / b[2])) <
             1e-6,
       ),
-    "Invalid strategy bounds",
+    "Declare grid bounds on the challenge or supply valid --bounds",
   );
   const original = JSON.parse(snapshot.original);
   validate(bounds, point(original));
@@ -133,6 +133,7 @@ export function adapter(v, modelKey, snapshot) {
     };
   }
   const description = {
+    digest: hash(JSON.stringify([source, policy])),
     memory: memory?.description,
     revision,
     bounds,
