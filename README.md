@@ -87,6 +87,8 @@ Use the current runner for challenges with a validation command. Earlier version
 
 For paired work, put `--confirm` or `--confirmation` in `confirmation.flag`. Leave both switches out of `evaluate`, including forms such as `--confirm=true`. Each worker checks the committed command before opening a journal, including on resume, replay and redraft. If a previous campaign used the confirmation data during search, correct the manifest, commit it and start again with fresh held-out data.
 
+Spell `guards` in the plural. The only fields in `confirmation` are `flag`, optional `inputs` and optional `guards`. Each guard needs a unique `metric`, a `direction` of `min` or `max` and an optional nonnegative `tolerance`. Unknown fields stop the run. Keep extra inputs separate from the manifest, candidate, fixed files and proposer inputs.
+
 Test your evaluator with distinguishable inputs. During search, assert that neither the flag nor any confirmation file is present. On confirmation, require the declared flag exactly once and use only the reserved data for that score. Include a broken candidate and a shortcut so a missing test cannot look like a gain. These checks cannot establish independent reproduction. The policy review script for this repository supports only tasks that need no extra confirmation files.
 
 ## Native autoresearch

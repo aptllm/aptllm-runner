@@ -518,6 +518,7 @@ test("policy review rejects mixed phases and extra confirmation files before mea
     for (const changes of [
       { evaluate: [...manifest.evaluate, "--confirmation"] },
       { confirmation: { flag: "--confirm", inputs: ["holdout.txt"] } },
+      { confirmation: { flag: "--confirm", guard: [] } },
     ]) {
       write(
         "challenges/gate/aptllm.json",
@@ -543,3 +544,41 @@ test("policy review rejects mixed phases and extra confirmation files before mea
     }
   });
 });
+
+for (const worker of ["bun", "native"]) {
+  test.if(worker === "bun" || !!binary)(
+    worker +
+      " rejects misspelled guards and overlapping files before starting a trial",
+    () => {
+      fixture(({ repo, commit, write, native }) => {
+        const g = { metric: "memory", direction: "min" };
+        write("cost.txt", "1");
+        for (const change of [
+          { guard: [g] },
+          { input: ["cost.txt"] },
+          { guards: null },
+          { inputs: null },
+          { guards: [g, g] },
+          { guards: [{ ...g, metric: "1bytes" }] },
+          { guards: [{ ...g, tolerance: null }] },
+          { guards: [{ ...g, tollerance: 1 }] },
+          { inputs: ["cost.txt", "COST.txt"] },
+          { inputs: ["cost.txt", "cost.txt/test"] },
+          { inputs: ["workers.json"] },
+          { inputs: ["CHECK.js"] },
+          { inputs: ["try.js"] },
+          { inputs: ["challenges/gate/aptllm.json"] },
+        ]) {
+          commit({ confirmation: { flag: "--confirm", ...change } });
+          const check =
+            worker === "bun"
+              ? () => load(repo, "gate")
+              : () => native("--offline", "--evaluations", "5");
+          expect(check).toThrow(/confirmation/i);
+          expect(existsSync(join(repo, ".aptllm"))).toBe(false);
+        }
+      });
+    },
+    30000,
+  );
+}

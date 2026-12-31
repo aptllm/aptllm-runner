@@ -98,13 +98,76 @@ function volunteer(v) {
 
 // Check at load time, before any scored call or saved work. A selected
 // candidate gets exactly one phase switch when prepare builds its evaluator.
-export function checkConfirmation(c) {
-  if (!["--confirm", "--confirmation"].includes(c.confirmation?.flag))
+export function checkConfirmation(c, name = "default") {
+  const rule = c.confirmation;
+  if (!["--confirm", "--confirmation"].includes(rule?.flag))
     throw Error("Missing confirmation protocol or unsupported flag");
   if (c.evaluate.some((arg) => /^--confirm(?:ation)?(?:=|$)/.test(arg)))
     throw Error(
       "Reserve confirmation for the selected candidate. Remove --confirm and --confirmation from evaluate.",
     );
+  // A misspelled guard list must never become an unguarded comparison.
+  if (
+    Object.keys(rule).some((key) => !["flag", "inputs", "guards"].includes(key))
+  )
+    throw Error("Unknown confirmation field. Use flag, inputs and guards.");
+  const { flag, inputs = [], guards = [] } = rule;
+  if (!Array.isArray(guards))
+    throw Error("Expected a confirmation guards array");
+  const metrics = new Set();
+  for (const g of guards) {
+    if (
+      !g ||
+      typeof g.metric !== "string" ||
+      !/^[a-zA-Z][a-zA-Z0-9_]*$/.test(g.metric) ||
+      metrics.has(g.metric) ||
+      !direction(g.direction) ||
+      (g.tolerance !== undefined &&
+        (!Number.isFinite(g.tolerance) || g.tolerance < 0)) ||
+      Object.keys(g).some(
+        (key) => !["metric", "direction", "tolerance"].includes(key),
+      )
+    )
+      throw Error(
+        "Invalid regression guard in confirmation. Use a unique metric, direction and optional tolerance.",
+      );
+    metrics.add(g.metric);
+  }
+  if (!Array.isArray(inputs) || inputs.length > 16)
+    throw Error("Invalid confirmation inputs");
+  const paths = [
+    name === "default" ? "aptllm.json" : "challenges/" + name + "/aptllm.json",
+    c.solution,
+    ...c.inputs,
+    ...(c.proposalInputs ?? []),
+  ].map((p) => String(p).toLowerCase());
+  for (const input of inputs) {
+    if (
+      typeof input !== "string" ||
+      !input
+        .split("/")
+        .every(
+          (segment) =>
+            /^[\w. -]+$/.test(segment) &&
+            ![".", "..", ".git", ".aptllm", ".nest"].includes(
+              segment.toLowerCase(),
+            ),
+        )
+    )
+      throw Error("Invalid confirmation input path");
+    const path = input.toLowerCase();
+    if (
+      paths.some(
+        (p) =>
+          p === path || p.startsWith(path + "/") || path.startsWith(p + "/"),
+      )
+    )
+      throw Error(
+        "Confirmation inputs must be distinct from search files and one another.",
+      );
+    paths.push(path);
+  }
+  return { flag, inputs, guards };
 }
 
 export function checkContract(c, name) {
@@ -136,12 +199,12 @@ export function checkContract(c, name) {
   require(c.seeds === undefined, "repeated seeds");
   require(Array.isArray(c.inputs) && c.inputs.length <= 64, "inputs");
   require(argv(c.evaluate), "evaluate command or execution profile");
-  if (c.confirmation !== undefined) checkConfirmation(c);
   require(c.validate === undefined ||
     (argv(c.validate) && c.volunteer === undefined), "validate command");
   require(c.propose === undefined || argv(c.propose), "propose command");
   require(c.proposalInputs === undefined ||
     Array.isArray(c.proposalInputs), "proposal inputs");
+  if (c.confirmation !== undefined) checkConfirmation(c, name);
   require(direction(c.direction) &&
     Number.isSafeInteger(c.timeoutMs) &&
     c.timeoutMs > 0 &&

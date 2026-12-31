@@ -11,12 +11,9 @@ function better(direction, a, b) {
 
 // Extra files are loaded from the same commit only for the confirmation process.
 export function prepare(snapshot) {
-  checkConfirmation(snapshot.c);
-  const rule = snapshot.c.confirmation;
-  const inputs = rule.inputs ?? [];
-  check(
-    Array.isArray(inputs) && inputs.length <= 16,
-    "Invalid confirmation inputs",
+  const { flag, inputs, guards } = checkConfirmation(
+    snapshot.c,
+    snapshot.challenge,
   );
   const files = new Map(snapshot.files);
   let size = 0;
@@ -27,23 +24,10 @@ export function prepare(snapshot) {
     check(size <= 8388608, "Confirmation inputs exceed 8 MiB");
     files.set(file, bytes);
   }
-  const guards = rule.guards ?? [];
-  check(
-    Array.isArray(guards) &&
-      guards.every(
-        (g) =>
-          g &&
-          /^[a-zA-Z][a-zA-Z0-9_]*$/.test(g.metric) &&
-          ["min", "max"].includes(g.direction) &&
-          Number.isFinite(g.tolerance ?? 0) &&
-          (g.tolerance ?? 0) >= 0,
-      ),
-    "Invalid regression guard",
-  );
   const c = {
     ...snapshot.c,
     inputs: [...snapshot.c.inputs, ...inputs],
-    evaluate: [...snapshot.c.evaluate, rule.flag],
+    evaluate: [...snapshot.c.evaluate, flag],
   };
   return { ...snapshot, files, c, guards, validationInputs: snapshot.c.inputs };
 }

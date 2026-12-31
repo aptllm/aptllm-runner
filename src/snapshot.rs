@@ -13,6 +13,7 @@ use std::{
 use tokio::{io::AsyncReadExt, time::timeout};
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Guard {
     pub metric: String,
     pub direction: String,
@@ -20,6 +21,7 @@ pub struct Guard {
     pub tolerance: f64,
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Confirmation {
     flag: String,
     #[serde(default)]
@@ -37,6 +39,8 @@ pub struct Challenge {
     #[serde(default)]
     pub ideas: Vec<String>,
     inputs: Vec<String>,
+    #[serde(default)]
+    proposal_inputs: Vec<String>,
     evaluate: Vec<String>,
     pub validate: Option<Vec<String>>,
     timeout_ms: u64,
@@ -219,8 +223,11 @@ impl Snapshot {
                     .is_none_or(|v| v.is_array() && raw.get("volunteer").is_none()),
             "Unsupported execution profile, validation or status. {help}"
         );
-        let mut c: Challenge = serde_json::from_value(raw)
-            .with_context(|| format!("Invalid numeric challenge. {help}"))?;
+        let mut c: Challenge = serde_json::from_value(raw).map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid numeric challenge. Check confirmation.flag, inputs and guards. {help}"
+            )
+        })?;
         c.metric = c.metric.trim().into();
         ensure!(
             matches!(c.direction.as_str(), "min" | "max")
@@ -228,8 +235,7 @@ impl Snapshot {
                 && c.validate.as_deref().is_none_or(valid_command)
                 && (1..=2_147_478_647).contains(&c.timeout_ms)
                 && (1..=2000).contains(&c.metric.encode_utf16().count())
-                && c.inputs.len() <= 64
-                && c.confirmation.inputs.len() <= 16,
+                && c.inputs.len() <= 64,
             "Invalid evaluation settings. {help}"
         );
         ensure!(
@@ -243,11 +249,48 @@ impl Snapshot {
                 .any(|arg| matches!(arg.split('=').next(), Some("--confirm" | "--confirmation"))),
             "Reserve confirmation for the selected candidate. Remove --confirm and --confirmation from evaluate."
         );
+        let mut metrics = HashSet::new();
         for g in &c.confirmation.guards {
             ensure!(
-                matches!(g.direction.as_str(), "min" | "max") && g.tolerance >= 0.,
-                "Invalid guard"
+                g.metric
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphabetic)
+                    && g.metric
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && metrics.insert(g.metric.as_str())
+                    && matches!(g.direction.as_str(), "min" | "max")
+                    && g.tolerance >= 0.,
+                "Invalid confirmation guard. Use a unique metric, direction and optional tolerance."
             );
+        }
+        ensure!(
+            c.confirmation.inputs.len() <= 16,
+            "Too many confirmation inputs"
+        );
+        // A numeric worker skips project proposers, but a declared proposal
+        // input still cannot be held out from search.
+        let mut fixed = vec![
+            format!("challenges/{name}/aptllm.json"),
+            c.solution.to_ascii_lowercase(),
+        ];
+        fixed.extend(
+            c.inputs
+                .iter()
+                .chain(&c.proposal_inputs)
+                .map(|p| p.to_ascii_lowercase()),
+        );
+        for input in &c.confirmation.inputs {
+            let path = input.to_ascii_lowercase();
+            ensure!(
+                validate(input).is_ok()
+                    && !fixed.iter().any(|p| {
+                        Path::new(p).starts_with(&path) || Path::new(&path).starts_with(p)
+                    }),
+                "Confirmation inputs must be valid and distinct from search files and one another."
+            );
+            fixed.push(path);
         }
         let original_bytes = read(&c.solution)?;
         ensure!(original_bytes.len() <= 262144, "Oversize solution");
