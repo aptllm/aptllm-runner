@@ -167,7 +167,6 @@ export function draft(snapshot, store, scope, id, out, seconds) {
       e.benchmark === t.benchmark &&
       e.development?.best === t.score &&
       Number.isFinite(t.score) &&
-      better(snapshot.c.direction, t.score, e.development.baseline) &&
       e.revision === snapshot.revision &&
       e.benchmark === snapshot.benchmark &&
       e.digest === hash(t.candidate) &&
@@ -200,6 +199,10 @@ export function draft(snapshot, store, scope, id, out, seconds) {
       );
     }
   }
+  check(
+    better(snapshot.c.direction, t.score, e.development.baseline),
+    "The recorded development score did not improve",
+  );
   const file = snapshot.c.solution;
   check(
     out &&

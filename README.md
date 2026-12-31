@@ -49,7 +49,7 @@ For another project, use `--repo PATH --challenge NAME`. The default reference i
 
 - For any editable text, put a literal argument array in the challenge's `propose` field and declare its files under `proposalInputs`. The command reads JSON from stdin with `parent.candidate`, `parent.score`, `attempt`, `history` and `campaign` containing the task, remaining evaluations and deadline. Return a single JSON object with the full candidate text in `candidate` and an explanation in `hypothesis`. Use `bun --no-env-file cli.js campaign --challenge NAME --evaluations 7 --seconds 20` on a challenge with a confirmation rule.
 - For a reusable numeric strategy, follow [the coordinate sweep](solvers/sweep/strategy.js) and [its policy](solvers/sweep/challenges/tuning/policy.json). Commit `strategy.js` and `challenges/tuning/policy.json` in the solver directory. Version 1 reads the original point, current parent, history of scored points, direction, attempt number, policy and bounds from stdin. Return a JSON object containing an in-bounds numeric array in `point` and a nonempty `hypothesis`. The sweep starts at the axis selected by its policy and varies one setting at a time. It eventually exhausts the grid.
-- To use a solver with `cli.js campaign`, pass `--strategy DIR`. Use the declared grid or supply `--bounds` as a JSON array of minimum, maximum and step triples. A method cannot change scoring rules by returning different commands. Model and strategy settings are optional and separate from measurement. Review any cost and data transfer before using them.
+- To use a solver with `cli.js campaign`, pass `--strategy DIR`. Use the declared grid or supply `--bounds` as a JSON array of minimum, maximum and step triples. Both workers permit a smaller grid that keeps the original point and aligns with every declared interval. A head-to-head comparison uses the full declared grid. A method cannot change scoring rules by returning different commands. Model and strategy settings are optional and separate from measurement. Review any cost and data transfer before using them.
 
 ### Keep and reproduce useful results
 
@@ -63,7 +63,11 @@ bun --no-env-file cli.js verify packet.json --challenge search --seconds 20
 
 A packet contains the numeric candidate, development score and identities. Inspect before sharing it. Verification checks the bytes and measures the development score again on a trusted checkout. Confirmation, guard checks and project tests still need independent review.
 
-For a smaller research note, use `bun --no-env-file compare.js --review ID --lesson exploration` with the comparison filename without `.json`. Choose `exploration`, `refinement`, `efficiency` or `other` to describe your hypothesis. Previewing reads the saved results without executing any repository program. The Markdown includes revision, benchmark, budget, parent digest when available, scores and outcome, including failed confirmation. It omits candidate text, model details, paths, host details and free-form logs. Review those identifiers and add a conclusion in your own words before choosing to share. Nothing is posted automatically.
+### Explain an unsuccessful idea
+
+Run `bun --no-env-file compare.js --review ID --lesson exploration` using the comparison filename without `.json`. Choose `exploration`, `refinement`, `efficiency` or `other` to describe the hypothesis. Previewing reads local evidence without executing repository code. The note names the solver revisions and digests, selected policy, parent digest when available, budget, scores and failure reason. It omits model details, candidate text, paths, machine identifiers and raw logs.
+
+For a numeric policy you are prepared to disclose, add `--include-points` to that review command. The preview then reads the selected policy and parent from the local journal and shows their numeric values. It stops if the journal and selection disagree. Keep those settings private if they reveal restricted work. Review the identifiers, add the specific conclusion you learned, and decide whether to paste the note into an existing project discussion. Nothing is posted automatically.
 
 ## Choose an execution path
 

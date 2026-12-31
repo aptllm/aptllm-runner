@@ -7,15 +7,17 @@ import { cpus, totalmem } from "node:os";
 import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { check, load, journal, hash } from "./engine.js";
-import { adapter } from "./adapters.js";
+import { adapter, point } from "./adapters.js";
+import { checkGrid, checkPoint } from "./contract.js";
 import { campaign, prepare } from "./review.js";
 
 const usage = [
   "bun --no-env-file compare.js --challenge NAME --strategy DIR [--against DIR] [--repo DIR]",
   "  --evaluations N --seconds N [--runs N] [--bounds JSON] [--usd-per-hour N] [--json]",
-  "bun --no-env-file compare.js --review ID --lesson exploration|refinement|efficiency|other [--repo DIR]",
+  "bun --no-env-file compare.js --review ID --lesson exploration|refinement|efficiency|other [--repo DIR] [--include-points]",
   "Compare a committed solver with the repo proposer or another solver. Each side gets the full budget per pair.",
   "Results stay in .aptllm. Review a saved result to print a limited Markdown note without executing the benchmark.",
+  "Only --include-points discloses the numeric parent and selected policy. Review all identifiers before sharing.",
 ].join("\n");
 const topics = {
   exploration: "Exploration may escape a local optimum",
@@ -32,12 +34,9 @@ function integer(value, min, max, name) {
   );
   return n;
 }
-function runSide(snap, strategy, side, store, challenge, budget, rate) {
-  // A unique local project allows replay through the normal history and
-  // packet commands while preventing one method from inheriting another's work.
-  const project = "pair-" + randomUUID();
+function scopeFor(snap, project, challenge) {
   const address = { workspace: "local", project, challenge };
-  const scope = hash(
+  return hash(
     JSON.stringify([
       "https://api.aptllm.com",
       address,
@@ -45,6 +44,13 @@ function runSide(snap, strategy, side, store, challenge, budget, rate) {
       snap.benchmark,
     ]),
   );
+}
+
+function runSide(snap, strategy, side, store, challenge, budget, rate) {
+  // A unique local project allows replay through the normal history and
+  // packet commands while preventing one method from inheriting another's work.
+  const project = "pair-" + randomUUID();
+  const scope = scopeFor(snap, project, challenge);
   check(!store.history(scope).length, "Expected an empty history");
   const start = performance.now();
   let result;
@@ -311,9 +317,52 @@ function summary(r) {
     .replace(/[\p{Cc}\p{Cf}]/gu, (x) => (x === "\n" ? x : " "));
 }
 
-// Export by selection, never interpolation of strategy output, evaluator strings,
-// local paths, raw user notes, model settings or candidate contents.
-function lesson(dir, id, topic) {
+// Resolve numeric points only on explicit request. Use the saved journal's
+// actual bytes and scope, never a solver-supplied display string.
+function coordinates(dir, r, t) {
+  checkGrid(r.bounds);
+  const scope = scopeFor(r, t.project, r.challenge);
+  const db = new Database(join(dir, "..", "history.sqlite"), {
+    readonly: true,
+  });
+  try {
+    const query = db.query("SELECT body FROM trials WHERE scope=? AND id=?");
+    function read(id, digest) {
+      const row = query.get(scope, id);
+      check(row, "The local trial is unavailable");
+      const trial = JSON.parse(row.body);
+      check(
+        trial.id === id &&
+          trial.scope === scope &&
+          trial.revision === r.revision &&
+          trial.benchmark === r.benchmark &&
+          trial.digest === digest &&
+          typeof trial.candidate === "string" &&
+          hash(trial.candidate) === digest &&
+          Number.isFinite(trial.score),
+        "Local trial does not match the selected policy",
+      );
+      const values = point(JSON.parse(trial.candidate));
+      checkPoint(r.bounds, values);
+      return { trial, values: JSON.stringify(values) };
+    }
+    const { trial, values } = read(t.winner, t.selectedDigest);
+    check(
+      trial.score === t.best && !!trial.parent === !!t.parentDigest,
+      "Selection changed",
+    );
+    const parent = trial.parent
+      ? read(trial.parent, t.parentDigest).values + " → "
+      : "";
+    return "  - Coordinates · " + parent + values;
+  } finally {
+    db.close();
+  }
+}
+
+// Export by selection. Keep solver text, evaluator strings, local paths,
+// free-form notes and model details out of the Markdown.
+function lesson(dir, id, topic, includePoints) {
   check(
     /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(
       id,
@@ -331,6 +380,9 @@ function lesson(dir, id, topic) {
   check(
     r.version === 1 &&
       r.id === id &&
+      ["min", "max"].includes(r.direction) &&
+      typeof r.challenge === "string" &&
+      /^[a-z0-9][a-z0-9-]{0,47}$/.test(r.challenge) &&
       Array.isArray(r.pairs) &&
       r.pairs.length > 0 &&
       r.pairs.length <= 20,
@@ -343,16 +395,32 @@ function lesson(dir, id, topic) {
     "",
     "Base " + digest(r.revision, 40),
     "Benchmark " + digest(r.benchmark),
+    "Goal · " + (r.direction === "min" ? "lower" : "higher") + " is better",
+    ...["reference", "alternative"].map((side) => {
+      const method = r[side];
+      return (
+        "Method · " +
+        side +
+        (method.kind === "repository"
+          ? " · repository proposer"
+          : " · " + digest(method.revision, 40) + " · " + digest(method.digest))
+      );
+    }),
     "Per method and pair · " +
       integer(r.budget.evaluations, 4, 1000, "evaluations") +
       " evaluations · " +
       integer(r.budget.seconds, 1, 3300, "seconds") +
       "s",
-    "Same machine, local measurements only. Review before sharing.",
+    "Local report from one machine. Review before sharing. Independent reproduction is still needed.",
     "",
   ];
   for (const [i, p] of r.pairs.entries()) {
-    check(p.runs.length === 2, "Invalid pair");
+    check(
+      Array.isArray(p.runs) &&
+        p.runs.length === 2 &&
+        p.runs[0].side !== p.runs[1].side,
+      "Invalid pair",
+    );
     for (const t of p.runs) {
       check(
         ["alternative", "reference"].includes(t.side) &&
@@ -370,6 +438,33 @@ function lesson(dir, id, topic) {
         return String(n);
       };
       const c = t.confirmation;
+      check(
+        Number.isSafeInteger(t.evaluations) &&
+          t.evaluations >= 1 &&
+          t.evaluations <= r.budget.evaluations &&
+          Number.isSafeInteger(t.elapsedMs) &&
+          t.elapsedMs >= 0,
+        "Invalid measurement cost",
+      );
+      check(
+        t.confirmed === (t.state === "passed") &&
+          !!c === ["passed", "tie", "regression"].includes(t.state),
+        "Invalid confirmation state",
+      );
+      if (c) {
+        const sign = r.direction === "min" ? 1 : -1;
+        check(
+          Array.isArray(c.regressions) && (t.best - t.baseline) * sign < 0,
+          "Invalid selection",
+        );
+        const outcome =
+          c.regressions.length || (c.score - c.reference) * sign > 0
+            ? "regression"
+            : c.score === c.reference
+              ? "tie"
+              : "passed";
+        check(t.state === outcome, "Conflicting confirmation results");
+      }
       lines.push(
         "- Pair " +
           (i + 1) +
@@ -388,8 +483,32 @@ function lesson(dir, id, topic) {
               score(c.score) +
               (c.regressions?.length ? " · guard regression" : "")
             : " · no confirmation") +
-          (t.parentDigest ? " · parent " + digest(t.parentDigest) : ""),
+          " · " +
+          t.evaluations +
+          " evaluations · " +
+          t.elapsedMs +
+          " ms",
       );
+      if (t.selectedDigest) {
+        lines.push(
+          "  - Selected policy · " +
+            digest(t.selectedDigest) +
+            (t.parentDigest
+              ? " · parent " + digest(t.parentDigest)
+              : " · original"),
+        );
+        if (includePoints) lines.push(coordinates(dir, r, t));
+      }
+      if (t.state === "regression")
+        lines.push(
+          c.regressions.length
+            ? "  - Do not reuse this change without fixing the guard regression."
+            : "  - The development gain reversed on held-out inputs. Recheck the hypothesis before repeating it.",
+        );
+      if (t.state === "no-valid-proposals")
+        lines.push(
+          "  - Resolve invalid proposals or timeouts before comparing search quality.",
+        );
     }
     if (!p.comparable)
       lines.push(
@@ -420,18 +539,25 @@ if (import.meta.main) {
         ].map((k) => [k, { type: "string" }]),
       ),
       json: { type: "boolean" },
+      "include-points": { type: "boolean" },
       help: { type: "boolean" },
     },
   });
   const root = resolve(v.repo ?? ".");
   const dir = join(root, ".aptllm/comparisons");
   if (v.help) console.log(usage);
-  else if (v.review !== undefined || v.lesson !== undefined) {
+  else if (
+    v.review !== undefined ||
+    v.lesson !== undefined ||
+    v["include-points"]
+  ) {
     check(
-      Object.keys(v).every((k) => ["repo", "review", "lesson"].includes(k)),
+      Object.keys(v).every((k) =>
+        ["repo", "review", "lesson", "include-points"].includes(k),
+      ),
       usage,
     );
-    console.log(lesson(dir, v.review, v.lesson));
+    console.log(lesson(dir, v.review, v.lesson, v["include-points"]));
   } else {
     const result = run(v, root, dir);
     console.log(v.json ? JSON.stringify(result) : summary(result));

@@ -1,6 +1,12 @@
 import { test, expect } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { adapter } from "./adapters.js";
@@ -93,7 +99,7 @@ test("paired runs use independent histories and keep local research separate fro
     }
     expect(result.environment.arch).toBe(process.arch);
     expect(JSON.stringify(result)).not.toContain(root);
-    const lesson = (topic) =>
+    const lesson = (topic, ...options) =>
       execFileSync(
         process.execPath,
         [
@@ -105,16 +111,39 @@ test("paired runs use independent histories and keep local research separate fro
           result.id,
           "--lesson",
           topic,
+          ...options,
         ],
         { stdio: "pipe", encoding: "utf8" },
       );
     const note = lesson("exploration");
     expect(note).toContain(result.benchmark);
     expect(note).toContain("Exploration");
+    expect(note).toContain("Selected policy");
+    expect(note).toContain("Local report");
+    expect(note).toContain(result.alternative.digest);
+    expect(note).not.toContain("Coordinates");
+    const detailed = lesson("exploration", "--include-points");
+    expect(detailed).toContain("Coordinates");
+    expect(detailed).toContain("4,25,20");
+    expect(detailed).toContain("1,25,20");
+    expect(detailed).not.toContain("elapsedMs");
+    expect(detailed).not.toContain(root);
     expect(note).not.toMatch(
       /hypothesis:|\.sqlite|[A-Za-z]:\\|\/Users|\/private|tokens|apiKey|candidate":|@|\.git\b/,
     );
     expect(() => lesson("paste-private-log")).toThrow();
+    const path = join(repo, ".aptllm", "comparisons", result.id + ".json");
+    const original = readFileSync(path, "utf8");
+    const changed = JSON.parse(original);
+    const method = changed.pairs[0].runs[0];
+    method.selectedDigest = "f".repeat(64);
+    writeFileSync(path, JSON.stringify(changed));
+    expect(() => lesson("exploration", "--include-points")).toThrow();
+    method.side = "reference\n@sensitive";
+    writeFileSync(path, JSON.stringify(changed));
+    expect(() => lesson("exploration")).toThrow();
+    writeFileSync(path, original);
+    expect(lesson("exploration")).toBe(note);
     expect(
       execFileSync("git", ["-C", repo, "status", "--porcelain"], {
         encoding: "utf8",
