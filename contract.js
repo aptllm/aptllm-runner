@@ -170,6 +170,17 @@ export function checkConfirmation(c, name = "default") {
   return { flag, inputs, guards };
 }
 
+const challengeFields = new Set([
+  "$schema", "metadata", "title", "objective", "ideas", "status", "direction",
+  "metric", "solution", "inputs", "evaluate", "timeoutMs", "validate", "tests",
+  "subjects", "receiptSchema", "volunteer", "criteria", "seeds", "propose",
+  "proposalInputs", "bounds", "confirmation",
+]);
+export function checkFields(manifest) {
+  if (Object.keys(manifest).some(key => !challengeFields.has(key) && !key.startsWith("x-")))
+    throw Error("Unknown challenge field. Use validate for tests and confirmation.guards for held-out checks. Move custom annotations into metadata or an x- field.");
+}
+
 export function checkContract(c, name) {
   const require = (ok, field) => {
     if (!ok)
@@ -184,6 +195,7 @@ export function checkContract(c, name) {
       );
   };
   require(c && typeof c === "object", "manifest");
+  checkFields(c);
   if (c.bounds !== undefined) checkGrid(c.bounds);
   require(text(c.title), "title");
   require(c.objective === undefined ||

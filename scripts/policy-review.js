@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { checkConfirmation } from "../contract.js";
+import { checkConfirmation, checkFields } from "../contract.js";
 
 function policy(root, name) {
   let path = root;
@@ -30,6 +30,7 @@ function policy(root, name) {
 }
 
 function measure(config, confirm) {
+  checkFields(config);
   // This receipt is specific to this repository's six simple policies. Never
   // turn an unsupported gate or result profile into a passing PR check.
   for (const field of ["validate", "tests", "criteria", "seeds", "receiptSchema", "subjects", "volunteer"]) {

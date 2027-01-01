@@ -207,6 +207,37 @@ impl Snapshot {
         let help = format!(
             "Use aptllm --challenge {name} check and aptllm --challenge {name} compare --base HEAD"
         );
+        const FIELDS: &[&str] = &[
+            "$schema",
+            "metadata",
+            "title",
+            "objective",
+            "ideas",
+            "status",
+            "direction",
+            "metric",
+            "solution",
+            "inputs",
+            "evaluate",
+            "timeoutMs",
+            "validate",
+            "tests",
+            "subjects",
+            "receiptSchema",
+            "volunteer",
+            "criteria",
+            "seeds",
+            "propose",
+            "proposalInputs",
+            "bounds",
+            "confirmation",
+        ];
+        ensure!(
+            raw.as_object().is_some_and(|fields| fields
+                .keys()
+                .all(|k| FIELDS.contains(&k.as_str()) || k.starts_with("x-"))),
+            "Unknown challenge field. Use validate for tests and confirmation.guards for held-out checks. Move custom annotations into metadata or an x- field."
+        );
         ensure!(valid_metadata(&raw), "Invalid challenge metadata. {help}");
         for key in ["criteria", "seeds", "receiptSchema", "subjects", "tests"] {
             ensure!(

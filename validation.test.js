@@ -516,6 +516,7 @@ test("policy review rejects mixed phases and extra confirmation files before mea
       'await Bun.write("started","x");console.log(JSON.stringify({score:1}))',
     );
     for (const changes of [
+      { validation: manifest.validate },
       { evaluate: [...manifest.evaluate, "--confirmation"] },
       { confirmation: { flag: "--confirm", inputs: ["holdout.txt"] } },
       { confirmation: { flag: "--confirm", guard: [] } },
@@ -582,3 +583,21 @@ for (const worker of ["bun", "native"]) {
     30000,
   );
 }
+
+test("unknown challenge fields cannot silently remove a required gate", () => {
+  fixture(({ repo, commit, native, manifest }) => {
+    for (const key of ["validation", "valdiate", "guard", "confirmaton", "Criteria"]) {
+      commit({ validate: undefined, [key]: manifest.validate });
+      expect(() => load(repo, "gate")).toThrow(/unknown.*field.*validate/i);
+      if (binary)
+        expect(() => native("--offline", "--evaluations", "5")).toThrow(/unknown.*field.*validate/i);
+      expect(existsSync(join(repo, ".aptllm"))).toBe(false);
+    }
+    commit({ "x-team": "local", metadata: { version: 1 }, $schema: "./aptllm.schema.json" });
+    expect(load(repo, "gate").benchmark).toBe(fingerprint);
+    if (binary) {
+      expect(native("--offline", "--evaluations", "5").best).toBe(2);
+      expect(native("--pack", "1").benchmark).toBe(fingerprint);
+    }
+  });
+}, 30000);

@@ -25,11 +25,19 @@ Use the same commands with any name below.
 | [rust-refinement](challenges/rust-refinement/aptllm.json) | Mean squared distance | Lower |
 | [search](challenges/search/aptllm.json) | Mean compressed bytes | Lower |
 
-Record the score and benchmark fingerprint. Edit only [the example policy](challenges/rust-adaptive/policy.json) within its declared bounds and repeat the baseline. Compare matching fingerprints. To confirm a promising change, run the following command on both the original and edited revisions.
+Record the score and benchmark fingerprint. Edit only [the example policy](challenges/rust-adaptive/policy.json) within its declared bounds. Use CLI v0.14+ with a clean starting commit and the edit still uncommitted. Replace SHA256 with the full baseline fingerprint. Preview the development comparison first.
 
 ```sh
-python3 -I -B challenges/rust-adaptive/evaluate.py --confirm
+aptllm --challenge rust-adaptive compare --base HEAD --repeat 3 --progress --dry-run --expect-benchmark SHA256
 ```
+
+Review the commit, file hashes and budget. Run the returned `plan.command` with its pins intact. Check the exit status and each pair in the JSON. If the change is promising, preview one separate confirmation pair before committing.
+
+```sh
+aptllm --challenge rust-adaptive compare --base HEAD --confirm --dry-run --expect-benchmark SHA256
+```
+
+Check that the base and edit still match. Review the confirmation rules and run the new `plan.command` once. Report any regression or failed guard. A tie leaves the improvement unconfirmed.
 
 For these six tuning tasks, open a policy-only pull request with both measurements and your hypothesis. CI compares the Action with the development evaluator. The separate policy review checks improvement on both splits and enforces confirmation guards.
 
@@ -86,6 +94,8 @@ For a numeric policy you are prepared to disclose, add `--include-points` to tha
 Use the current runner for challenges with a validation command. Earlier versions could skip it. Both workers run each check on a fresh copy of the same candidate and fixed inputs before scoring. Invalid attempts consume budget and receive no score. Changing the command changes the benchmark fingerprint. Validation never sees proposal-only or extra confirmation files. An old unvalidated journal cannot be relabelled as validated. Use a fresh native `--series` and repeat the search. Before proposing a patch, verify the final diff with `aptllm --challenge NAME compare --base HEAD`, test the production caller and run the owning package's normal checks.
 
 For paired work, put `--confirm` or `--confirmation` in `confirmation.flag`. Leave both switches out of `evaluate`, including forms such as `--confirm=true`. Each worker checks the committed command before opening a journal, including on resume, replay and redraft. If a previous campaign used the confirmation data during search, correct the manifest, commit it and start again with fresh held-out data.
+
+Use `validate` for required tests. Check the field names before starting a campaign. Put custom annotations in `metadata` or fields prefixed with `x-`. Runner also accepts `$schema` for editor support. Unknown top-level fields stop the run before scoring.
 
 Spell `guards` in the plural. The only fields in `confirmation` are `flag`, optional `inputs` and optional `guards`. Each guard needs a unique `metric`, a `direction` of `min` or `max` and an optional nonnegative `tolerance`. Unknown fields stop the run. Keep extra inputs separate from the manifest, candidate, fixed files and proposer inputs.
 
