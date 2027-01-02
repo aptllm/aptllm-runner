@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,7 +12,8 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, time::timeout};
 
-#[derive(Deserialize)]
+// Keep CLI guard key order when serializing the confirmation identity.
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Guard {
     pub metric: String,
@@ -164,6 +165,56 @@ impl Snapshot {
             if !hidden {
                 state.update(serde_json::to_vec(&(path, data.len()))?);
                 state.update(data);
+            }
+        }
+        Ok(hex::encode(state.finalize()))
+    }
+
+    pub fn challenge(&self) -> &str {
+        &self.name
+    }
+
+    // Match CLI v0.15.0, including JSON.stringify's formatting of fractional
+    // tolerances, executable bits and the ordered bytes of the held-out inputs.
+    pub fn confirmation_fingerprint(&self, benchmark: &str) -> Result<String> {
+        struct JsNumbers;
+        impl serde_json::ser::Formatter for JsNumbers {
+            fn write_f64<W: ?Sized + std::io::Write>(
+                &mut self,
+                writer: &mut W,
+                value: f64,
+            ) -> std::io::Result<()> {
+                writer.write_all(ryu_js::Buffer::new().format_finite(value).as_bytes())
+            }
+        }
+        let rule = &self.c.confirmation;
+        let executable: Vec<_> = self
+            .c
+            .inputs
+            .iter()
+            .filter(|file| self.executable.contains(*file))
+            .collect();
+        let mut prefix = serde_json::Serializer::with_formatter(Vec::new(), JsNumbers);
+        (
+            "aptllm-local-confirmation-v1",
+            benchmark,
+            "open",
+            self.c.timeout_ms,
+            &rule.flag,
+            &rule.guards,
+            executable,
+        )
+            .serialize(&mut prefix)?;
+        let mut state = Sha256::new();
+        state.update(prefix.into_inner());
+        for (name, bytes, held_out) in &self.files {
+            if *held_out {
+                state.update(serde_json::to_vec(&(
+                    name,
+                    bytes.len(),
+                    self.executable.contains(name),
+                ))?);
+                state.update(bytes);
             }
         }
         Ok(hex::encode(state.finalize()))

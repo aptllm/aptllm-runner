@@ -142,6 +142,14 @@ test.if(!!binary)(
       const [first, draft] = run(1);
       expect(first.state).toBe("passed");
       expect(draft.state).toBe("draft-ready");
+      const bundle = JSON.parse(readFileSync(join(draft.out, "review.json")));
+      expect(bundle.validation).toBe("undeclared");
+      expect(bundle.replayValidations).toBe(0);
+      expect(bundle.preview.argv).not.toContain("--require-validation");
+      expect(bundle.preview.argv.at(-1)).toBe("--dry-run");
+      expect(readFileSync(join(draft.out, "PR.md"), "utf8")).toContain(
+        "No validation command",
+      );
       git("apply", "--check", join(draft.out, "candidate.patch"));
       expect(
         JSON.parse(readFileSync(join(draft.out, "review.json")))

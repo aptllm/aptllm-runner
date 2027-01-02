@@ -11,6 +11,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 connectllm = { version = "=0.3.0", default-features = false, features = ["openai", "local"] }
 libc = "0.2"
+ryu-js = "1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tempfile = "3"

@@ -10,6 +10,8 @@ const options = { scope: "test", task: "improve", evaluations: 6, seconds: 10 };
 function fixture() {
   const revision = "a".repeat(40);
   const snapshot = {
+    challenge: "default",
+    executable: new Set(),
     revision,
     head: () => revision,
     benchmark: "b".repeat(64),
@@ -77,6 +79,16 @@ test("two cycles reserve one pair, isolate checks, persist and recheck a single-
       ),
     ).toThrow("replay changed");
     draft(snapshot, store, "test", result.winner, out, 5);
+    const bundle = JSON.parse(readFileSync(join(out, "review.json")));
+    expect(bundle.validation).toBe("undeclared");
+    expect(bundle.replayValidations).toBe(0);
+    expect(bundle.preview.argv).not.toContain("--require-validation");
+    expect(bundle.preview.challenge).toBe("default");
+    expect(bundle.preview.argv.at(-1)).toBe("--dry-run");
+    const note = readFileSync(join(out, "PR.md"), "utf8");
+    expect(note).toContain("No validation command");
+    expect(note).toContain(bundle.preview.command);
+    expect(note).not.toContain("secret.json");
     writeFileSync(join(dir, "policy.json"), snapshot.original);
     execFileSync("git", ["apply", join(out, "candidate.patch")], { cwd: dir });
     expect(readFileSync(join(dir, "policy.json"), "utf8")).toBe(

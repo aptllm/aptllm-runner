@@ -89,7 +89,7 @@ For a numeric policy you are prepared to disclose, add `--include-points` to tha
 | Repeated seeds or guard status | Yes | Use CLI | Use CLI |
 | Search | External edits | Proposal command or numeric strategy | Numeric grid |
 | Confirmation | Check separately per project | Paired campaign | Required paired evaluation |
-| Review output | Markdown comparison | Local numeric JSON patch | Local numeric array patch |
+| Review output | Paired scores, checks and a replay command | Local numeric JSON patch and review preview | Local numeric array patch and review preview |
 
 Use the current runner for challenges with a validation command. Earlier versions could skip it. Both workers run each check on a fresh copy of the same candidate and fixed inputs before scoring. Invalid attempts consume budget and receive no score. Changing the command changes the benchmark fingerprint. Validation never sees proposal-only or extra confirmation files. An old unvalidated journal cannot be relabelled as validated. Use a fresh native `--series` and repeat the search. Before proposing a patch, verify the final diff with `aptllm --challenge NAME compare --base HEAD`, test the production caller and run the owning package's normal checks.
 
@@ -116,6 +116,23 @@ A series retains an atomic journal at `.aptllm/native/REVISION/CHALLENGE/SERIES.
 Each measurement uses the declared evaluator and files from Git HEAD in a disposable directory. Confirmation receives additional declared inputs. Two evaluations are reserved for the reference and best new development gain. A tie, guard regression or missing confirmation cannot produce a passing result. These checks run on the same machine. Inspect the result and replay before adoption. Trust the repository before running its programs. Temporary directories do not sandbox malicious code.
 
 The initial native interface supports `challenges/NAME/aptllm.json` with a single numeric score, numeric JSON array solution and explicit confirmation rule. Use a `bounds` field or supply `--bounds` as JSON triples of minimum, maximum and step. Composite criteria, repeated seeds, external subjects, custom receipt schemas remain outside the native interface. CLI settings include `--repo`, `--port`, and `--policy '[25,30]'` for the proposal radius and percentage of global samples. Use separate trusted checkouts when testing concurrent work.
+
+## Review a worker's patch
+
+Both workers keep drafts local. A `draft-ready` result means the worker replayed a gain on its development and confirmation inputs. It still needs independent review. Before opening a pull request, inspect the three files in the output directory.
+
+| File | What to check |
+| --- | --- |
+| `candidate.patch` | Only the intended solution changed. The diff addresses the real caller and respects the project’s constraints. |
+| `review.json` | `validation` is `passed` or `undeclared`. `replayValidations` counts checks during replay. `preview` holds both file hashes, the benchmark and confirmation fingerprints, and the preview arguments. |
+| `PR.md` | Check the scores and validation status before copying anything. Review the proposed text for private details. |
+
+1. Start with a clean, trusted checkout at `preview.base`. Inspect the patch before applying it. Run the preview printed in `PR.md` with [AptLLM CLI v0.15.0 or later](https://github.com/aptllm/aptllm-cli#review-one-selected-edit). The preview measures nothing. If scripting, pass `preview.argv` directly with the shell disabled.
+2. Match `baseSha256` and `workingSha256` in the CLI response against `preview` in the bundle. Stop on any mismatch. Keep both fingerprints and any `--require-validation` flag in place. File hashes can differ even when two edits look equivalent.
+3. Run the project’s tests in isolation. Include a test that fails for a wrong answer or shortcut. An undeclared validator means the worker did not run a project validation command. A passing validator covers only what it checked.
+4. Check the measurement budget and minimum useful gain. To set a higher threshold, add `--min-gain NUMBER` to the preview first. Use the resulting plan once. Review each pair and the exit status. Report failures and trade-offs as well as improvements.
+
+Earlier workers could omit a required test. For an older bundle, inspect its base revision and patch manually. Follow the CLI review instructions and require validation when the project specifies it. If the author intended a validator but none is declared, stop and fix the challenge first.
 
 ## Review your change
 

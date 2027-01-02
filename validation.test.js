@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -79,6 +80,44 @@ function fixture(run) {
 // aptllm --challenge gate check, with the exact file bytes above.
 const fingerprint =
   "cc8d1f1388674e84405f7bf4b6fc84e12249a8076a470a142c96c751940344ab";
+function expectValidatedPreview(dir, revision) {
+  const data = JSON.parse(readFileSync(join(dir, "review.json")));
+  const text = readFileSync(join(dir, "PR.md"), "utf8");
+  const confirmationFingerprint =
+    "cb9ad39b18431eb5fadb80f8a8424a4d512bd30484f98647164f6047aeefe32d";
+  const argv = [
+    "aptllm",
+    "--challenge",
+    "gate",
+    "--expect-benchmark",
+    fingerprint,
+    "review",
+    "--base",
+    revision,
+    "--require-validation",
+    "--expect-confirmation",
+    confirmationFingerprint,
+    "--dry-run",
+  ];
+  expect(data.validation).toBe("passed");
+  expect(data.replayValidations).toBe(4);
+  expect(data.replayEvaluations).toBe(4);
+  expect(data.preview).toEqual({
+    challenge: "gate",
+    base: revision,
+    benchmark: fingerprint,
+    confirmationFingerprint,
+    baseSha256: hash("[3]"),
+    workingSha256: hash("[2]"),
+    argv,
+    command: argv.join(" "),
+  });
+  expect(text).toContain(argv.join(" "));
+  expect(text).toContain("Required validation passed");
+  expect(text).toContain("candidate.patch");
+  expect(text).not.toContain("check.js");
+  expect(text).not.toContain("--expect-plan");
+}
 const unvalidated =
   "0cd751b679498540bb625fc84ab1a12211a1ed647133672bf743b259eadf898d";
 test("validation participates in the CLI identity and gates every scored attempt", () => {
@@ -111,6 +150,7 @@ test("validation participates in the CLI identity and gates every scored attempt
       ).toThrow(/validation/i);
       const out = join(repo, "review");
       draft(snap, db, limits.scope, good.id, out, 10);
+      expectValidatedPreview(out, snap.revision);
       git("apply", "--check", join(out, "candidate.patch"));
       // Pre-validation reviews and even a mislabelled passing decision must fail closed.
       for (const benchmark of [unvalidated, fingerprint]) {
@@ -157,6 +197,10 @@ test.if(!!binary)(
       const redraft = (n) =>
         native("--redraft", String(n), "--draft-seconds", "10");
       const ready = redraft(1);
+      expectValidatedPreview(
+        ready.out,
+        git("rev-parse", "HEAD").toString().trim(),
+      );
       git("apply", "--check", join(ready.out, "candidate.patch"));
       expect(() => redraft(2)).toThrow();
       expect(() => native("--pack", "2")).toThrow();
@@ -263,6 +307,79 @@ test("a proposer or a saved artifact cannot expand the challenge grid", () => {
             "5",
           ).best,
         ).toBe(2);
+      }
+    } finally {
+      db.close();
+    }
+  });
+}, 30000);
+
+test("review previews bind executable inputs, ordered fixtures and canonical guard tolerances", () => {
+  fixture(({ repo, native, commit, write }) => {
+    const first = "challenges/gate/second.json";
+    const last = "challenges/gate/first.json";
+    write(first, "[2]");
+    write(last, "[1]");
+    const tolerances = [0, 1, 0.000001, 1e-7, 1e21, 1.0000000000000002];
+    const guards = tolerances.map((tolerance, i) => ({
+      metric: "cost" + i,
+      direction: "min",
+      tolerance,
+    }));
+    const metrics = Object.fromEntries(guards.map((g) => [g.metric, 1]));
+    write(
+      "score.js",
+      'console.log(JSON.stringify({score:(await Bun.file("workers.json").json())[0],metrics:' +
+        JSON.stringify(metrics) +
+        "}))",
+    );
+    for (const path of [first, "score.js"]) chmodSync(join(repo, path), 0o755);
+    commit({
+      confirmation: {
+        inputs: [first, last],
+        flag: "--confirmation",
+        guards: guards.map(({ metric, direction, tolerance }, i) =>
+          i === 0 ? { direction, metric } : { tolerance, direction, metric },
+        ),
+      },
+    });
+    const snap = load(repo, "gate");
+    const expected = hash(
+      JSON.stringify([
+        "aptllm-local-confirmation-v1",
+        snap.benchmark,
+        "open",
+        3000,
+        "--confirmation",
+        guards,
+        ["score.js"],
+      ]) +
+        JSON.stringify([first, 3, true]) +
+        "[2]" +
+        JSON.stringify([last, 3, false]) +
+        "[1]",
+    );
+    const db = journal(":memory:");
+    try {
+      const best = campaign(snap, db, limits);
+      const out = join(repo, "bundle");
+      draft(snap, db, limits.scope, best.winner, out, 10);
+      const preview = (dir) =>
+        JSON.parse(readFileSync(join(dir, "review.json"))).preview;
+      expect(preview(out).confirmationFingerprint).toBe(expected);
+      expect(preview(out).command).toContain(
+        "--expect-confirmation " + expected,
+      );
+      expect(readFileSync(join(out, "PR.md"), "utf8")).not.toContain(first);
+      if (binary) {
+        const run = native("--offline", "--evaluations", "5");
+        const retry = native(
+          "--redraft",
+          String(run.winner),
+          "--draft-seconds",
+          "10",
+        );
+        expect(preview(retry.out)).toEqual(preview(out));
       }
     } finally {
       db.close();

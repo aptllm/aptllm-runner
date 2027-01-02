@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -138,6 +139,67 @@ export function campaign(snapshot, store, options, cycles = 1) {
   };
 }
 
+// Match the CLI's local confirmation fingerprint. Read only the files already
+// used for this replay. Development fingerprints alone omit the holdout.
+function reviewPreview(snapshot, holdout, candidate) {
+  const { c, challenge, revision: base, benchmark, executable } = snapshot;
+  check(
+    typeof challenge === "string" &&
+      /^[a-z0-9][a-z0-9-]{0,47}$/.test(challenge) &&
+      /^[a-f0-9]{40}$/.test(base) &&
+      /^[a-f0-9]{64}$/.test(benchmark),
+    "Expected a named challenge and a pinned revision and benchmark",
+  );
+  const { flag, inputs = [] } = c.confirmation;
+  const guards = holdout.guards.map(({ metric, direction, tolerance = 0 }) => ({
+    metric,
+    direction,
+    tolerance,
+  }));
+  const h = createHash("sha256").update(
+    JSON.stringify([
+      "aptllm-local-confirmation-v1",
+      benchmark,
+      c.status ?? "open",
+      c.timeoutMs,
+      flag,
+      guards,
+      c.inputs.filter((file) => executable.has(file)),
+    ]),
+  );
+  for (const file of inputs) {
+    const bytes = holdout.files.get(file);
+    h.update(JSON.stringify([file, bytes.length, executable.has(file)])).update(
+      bytes,
+    );
+  }
+  const confirmationFingerprint = h.digest("hex");
+  const argv = [
+    "aptllm",
+    "--challenge",
+    challenge,
+    "--expect-benchmark",
+    benchmark,
+    "review",
+    "--base",
+    base,
+    ...(c.validate ? ["--require-validation"] : []),
+    "--expect-confirmation",
+    confirmationFingerprint,
+    "--dry-run",
+  ];
+  return {
+    challenge,
+    base,
+    benchmark,
+    confirmationFingerprint,
+    baseSha256: hash(snapshot.original),
+    workingSha256: hash(candidate),
+    argv,
+    command: argv.join(" "),
+  };
+}
+
 // A review bundle is local only. Recheck the exact winner before producing a patch.
 export function draft(snapshot, store, scope, id, out, seconds) {
   const t = store.get(scope, id),
@@ -251,9 +313,21 @@ export function draft(snapshot, store, scope, id, out, seconds) {
       patch = err.stdout;
     }
     check(patch?.length, "No patch");
+    const preview = reviewPreview(snapshot, holdout, t.candidate);
+    const validated = !!snapshot.c.validate;
+    const evidence = {
+      ...e,
+      replayEvaluations: 4,
+      replayValidations: validated ? 4 : 0,
+      validation: validated ? "passed" : "undeclared",
+      preview,
+    };
     mkdirSync(out, { mode: 0o700 });
     writeFileSync(join(out, "candidate.patch"), patch);
-    writeFileSync(join(out, "review.json"), JSON.stringify(e, null, 2) + "\n");
+    writeFileSync(
+      join(out, "review.json"),
+      JSON.stringify(evidence, null, 2) + "\n",
+    );
     writeFileSync(
       join(out, "PR.md"),
       [
@@ -271,9 +345,22 @@ export function draft(snapshot, store, scope, id, out, seconds) {
           " to " +
           e.candidate.score +
           ".",
-        "Both comparisons replayed locally. Independent review is still required.",
         "",
-        "Attempt `" + id + "`",
+        validated
+          ? "Required validation passed for the base and the edit on both replays."
+          : "No validation command was declared. Check correctness separately.",
+        "",
+        "### Review this edit",
+        "",
+        "In a clean checkout of the base commit, inspect and apply `candidate.patch`. Preview with AptLLM CLI v0.15.0 or later.",
+        "",
+        "```sh",
+        preview.command,
+        "```",
+        "",
+        "Match both file hashes to `review.json`. Inspect the evaluator and run the project tests, including a test that would catch a shortcut. Review the budget before running the returned plan in isolation.",
+        "",
+        "Attempt `" + id + "`. Independent review is still required.",
         "",
       ].join("\n"),
     );
