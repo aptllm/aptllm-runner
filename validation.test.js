@@ -703,14 +703,26 @@ for (const worker of ["bun", "native"]) {
 
 test("unknown challenge fields cannot silently remove a required gate", () => {
   fixture(({ repo, commit, native, manifest }) => {
-    for (const key of ["validation", "valdiate", "guard", "confirmaton", "Criteria"]) {
+    for (const key of [
+      "validation",
+      "valdiate",
+      "guard",
+      "confirmaton",
+      "Criteria",
+    ]) {
       commit({ validate: undefined, [key]: manifest.validate });
       expect(() => load(repo, "gate")).toThrow(/unknown.*field.*validate/i);
       if (binary)
-        expect(() => native("--offline", "--evaluations", "5")).toThrow(/unknown.*field.*validate/i);
+        expect(() => native("--offline", "--evaluations", "5")).toThrow(
+          /unknown.*field.*validate/i,
+        );
       expect(existsSync(join(repo, ".aptllm"))).toBe(false);
     }
-    commit({ "x-team": "local", metadata: { version: 1 }, $schema: "./aptllm.schema.json" });
+    commit({
+      "x-team": "local",
+      metadata: { version: 1 },
+      $schema: "./aptllm.schema.json",
+    });
     expect(load(repo, "gate").benchmark).toBe(fingerprint);
     if (binary) {
       expect(native("--offline", "--evaluations", "5").best).toBe(2);
@@ -718,3 +730,223 @@ test("unknown challenge fields cannot silently remove a required gate", () => {
     }
   });
 }, 30000);
+
+test.if(!!binary)(
+  "native validation failures advance the adaptive policy across restarts",
+  () => {
+    fixture(({ write, native, commit }) => {
+      write(
+        "check.js",
+        'if ((await Bun.file("workers.json").json())[0] !== 3) process.exit(1)',
+      );
+      commit({ bounds: [[1, 100, 1]] });
+      const search = (count) =>
+        native("--offline", "--adaptive", "--evaluations", String(count + 3));
+      const first = search(2);
+      const second = search(3);
+      expect(first.state).toBe("no-valid-proposals");
+      expect(second.validProposals).toBe(0);
+      const { trials } = JSON.parse(readFileSync(second.journal));
+      expect(trials.map((t) => t.policy)).toEqual([
+        [44, 85],
+        [25, 4],
+        [25, 4],
+        [44, 85],
+        [25, 4],
+      ]);
+      expect(trials.every((t) => t.parent === 0 && t.score === null)).toBe(
+        true,
+      );
+    });
+  },
+);
+
+test("workers reject rounded controls but allow exact decimals and unrelated numeric annotations", () => {
+  fixture(({ repo, git, write, manifest, native }) => {
+    write(
+      "check.js",
+      'if ((await Bun.file("workers.json").json())[0] !== 3) process.exit(1)',
+    );
+    git("add", "check.js");
+    for (const [number, valid] of [
+      ["1.00E-1", true],
+      ["1.00000000000000001", false],
+      ["9e-900", false],
+      ["0.0", true],
+    ]) {
+      const raw = JSON.stringify({
+        ...manifest,
+        "x-label": "tolerance 1e-900",
+        confirmation: {
+          flag: "--confirm",
+          guards: [{ metric: "work", direction: "min", tolerance: "number" }],
+        },
+      })
+        .replace('"number"', number)
+        .replace('"x-label":', '"x-counter":9007199254740993,"x-label":');
+      write("challenges/gate/aptllm.json", raw);
+      git("add", "challenges");
+      git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "Update controls",
+      );
+      if (!valid) {
+        expect(() => load(repo, "gate")).toThrow(/round/i);
+        if (binary)
+          expect(() => native("--offline", "--evaluations", "4")).toThrow(
+            /round/i,
+          );
+      } else {
+        expect(load(repo, "gate").c.confirmation.guards[0].tolerance).toEqual(
+          Number(number),
+        );
+        if (binary)
+          expect(native("--offline", "--evaluations", "4").validProposals).toBe(
+            0,
+          );
+      }
+    }
+  });
+});
+
+test("both workers preserve a scalar root solution, composite score, subjects, schema and guards", () => {
+  fixture(({ repo, manifest, git, write }) => {
+    const options = { cwd: repo, stdio: "pipe", timeout: 30000 };
+    const native = (...args) =>
+      JSON.parse(
+        execFileSync(binary, ["--challenge", "default", ...args], options),
+      );
+    write("workers.json", "3\n");
+    write(
+      "try.js",
+      'console.log(JSON.stringify({candidate:"2",hypothesis:"one less"}))',
+    );
+    write(
+      "check.js",
+      'if ((await Bun.file("workers.json").json()) < 2) process.exit(1)',
+    );
+    const meta = {
+      ...manifest,
+      subjects: [{ revision: "v2", id: "local/data", kind: "dataset" }],
+      receiptSchema: "measurement-v2",
+      criteria: [
+        { weight: 1, scale: 1.2e-7, name: "latency", direction: "min" },
+        { name: "quality", direction: "max", weight: 0, min: 0.6 },
+      ],
+      confirmation: {
+        flag: "--confirm",
+        guards: [{ direction: "max", metric: "quality", tolerance: 0.1 }],
+      },
+    };
+    write("aptllm.json", JSON.stringify(meta));
+    const save = (schema, split) => {
+      write(
+        "score.js",
+        `
+        const n=await Bun.file("workers.json").json();
+        if (typeof n !== "number") process.exit(1);
+        const hiding = process.argv.includes("--confirm");
+        const loss = ` +
+          split +
+          `;
+        console.log(JSON.stringify({
+          metrics:{latency: n*1.2e-7,quality:n===2 && loss ? 0.7 : 0.8},
+          receipt: JSON.stringify({schema:` +
+          JSON.stringify(schema) +
+          `})
+        }));`,
+      );
+      git(
+        "add",
+        "workers.json",
+        "check.js",
+        "score.js",
+        "try.js",
+        "aptllm.json",
+      );
+      git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "Worker parity",
+      );
+    };
+    const search = () => {
+      const snap = load(repo, "default");
+      const db = journal(":memory:");
+      try {
+        return campaign(snap, db, { ...limits, evaluations: 4 });
+      } finally {
+        db.close();
+      }
+    };
+    save("measurement-v2", "hiding");
+    const js = search();
+    expect(js.review.state).toBe("passed");
+    if (binary) {
+      const rust = native("--offline", "--evaluations", "5");
+      expect(rust.state).toBe("passed");
+      expect(rust.best).toBe(js.best);
+      const pkt = native("--pack", String(rust.winner));
+      expect(pkt.benchmark).toBe(js.review.benchmark);
+      expect(pkt.candidate).toBe("2");
+      expect(verify(pkt, load(repo, "default"), "default", 5).matched).toBe(
+        true,
+      );
+      const redraft = native(
+        "--redraft",
+        String(rust.winner),
+        "--draft-seconds",
+        "10",
+      );
+      expect(
+        JSON.parse(readFileSync(join(redraft.out, "review.json"))).preview
+          .workingSha256,
+      ).toBe(hash("2"));
+    }
+    save("measurement-v2", "!hiding");
+    expect(() => search()).toThrow(/No valid/);
+    if (binary)
+      expect(native("--offline", "--evaluations", "5").validProposals).toBe(0);
+    save("old-schema", "hiding");
+    expect(() => search()).toThrow(/receipt/i);
+    if (binary)
+      expect(() => native("--offline", "--evaluations", "5")).toThrow(
+        /receipt/i,
+      );
+  });
+}, 30000);
+
+test.if(!!binary)(
+  "a native proposal timeout preserves time to confirm the earlier gain",
+  () => {
+    fixture(({ commit, write, native }) => {
+      write(
+        "check.js",
+        'if ((await Bun.file("workers.json").json())[0] < 2) await Bun.sleep(8000)',
+      );
+      commit({ timeoutMs: 10000 });
+      const result = native(
+        "--offline",
+        "--evaluations",
+        "5",
+        "--seconds",
+        "5",
+      );
+      expect(result.state).toBe("passed");
+      expect(result.evaluations).toBe(5);
+      const { trials } = JSON.parse(readFileSync(result.journal));
+      expect(trials.map((t) => t.score)).toEqual([2, null]);
+      expect(trials[1].error).toMatch(/time/i);
+    });
+  },
+  15000,
+);

@@ -1,6 +1,8 @@
 //! Local research on committed numeric AptLLM challenges. No checkout writes outside .aptllm.
+mod decimal;
 mod hosted;
 mod progress;
+mod scoring;
 mod search;
 mod session;
 mod snapshot;
@@ -20,7 +22,7 @@ use std::{
     time::Duration,
 };
 use studio::Studio;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 #[derive(Parser)]
 #[command(
@@ -190,7 +192,12 @@ fn regressions(guards: &[Guard], a: &Value, b: &Value) -> Result<Vec<String>> {
         let end = b[&g.metric]
             .as_f64()
             .context("Missing confirmation candidate metric")?;
-        if better(&g.direction, start, end) && (start - end).abs() > g.tolerance {
+        let (a, b) = if g.direction == "max" {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        if a > b && decimal::exceeds(a, b, g.tolerance) {
             failed.push(g.metric.clone());
         }
     }
@@ -251,7 +258,7 @@ async fn run(args: Args) -> Result<()> {
                 && trial.point.iter().zip(maxima).all(|(&v, hi)| v <= hi),
             "Invalid journal point"
         );
-        let candidate = snapshot::numeric_json(&grid.decode(&trial.point))?;
+        let candidate = snap.numeric_json(&grid.decode(&trial.point))?;
         if args.redraft.is_some() {
             let review = state
                 .reviews
@@ -391,6 +398,7 @@ impl Worker {
     async fn search(
         &mut self,
         evaluations: u32,
+        seconds: u64,
         assignment: Option<&str>,
         axis: Option<usize>,
     ) -> Result<Value> {
@@ -406,6 +414,11 @@ impl Worker {
             policy,
             adaptive,
         } = self;
+        // Match the Bun campaign. Keep the full-cycle timeout outside
+        // this function so the held-out pair cannot exceed the total budget.
+        let fraction = (2.0 / f64::from(evaluations)).max(0.2);
+        let search_until =
+            Instant::now() + Duration::from_secs_f64(seconds as f64 * (1.0 - fraction));
         let c = &snap.c;
         let eligible = |p: &Point| {
             axis.is_none_or(|a| {
@@ -417,7 +430,8 @@ impl Worker {
         };
         let mut seen: HashSet<_> = state.trials.iter().map(|r| r.point.clone()).collect();
         seen.insert(start.clone());
-        let (baseline, _) = snap.baseline(false).await?;
+        let (baseline, reference_metrics) = snap.baseline(false).await?;
+        let floors = c.guards(false);
         let begin = state.trials.len();
         let mut parent = start.clone();
         let mut parent_id = 0;
@@ -432,7 +446,11 @@ impl Worker {
             if !eligible(&t.point) {
                 continue;
             }
-            let Some(score) = t.score else { continue };
+            let Some(score) = t.score else {
+                // Rebuild the same policy state that a continuous run sees.
+                progress.observe(false);
+                continue;
+            };
             let improved = better(&c.direction, score, leader);
             progress.observe(improved);
             if improved {
@@ -444,6 +462,9 @@ impl Worker {
         let mut winner = None;
         let mut best = baseline;
         for _ in 0..evaluations - 3 {
+            if Instant::now() >= search_until {
+                break;
+            }
             ensure!(head(root)? == snap.revision, "HEAD changed");
             let seed = state.trials.len() as u64 + 1;
             let active = adaptive.map_or(*policy, |config| progress.policy(config));
@@ -476,14 +497,16 @@ impl Worker {
                     .take(16)
                     .map(|r| json!([r.point, r.score]))
                     .collect();
-                client
-                    .choose(
-                        json!({"incumbent":[parent,leader],"recent":rows}),
-                        &options,
-                        maxima,
-                        &c.direction,
-                    )
-                    .await?
+                let choice = client.choose(
+                    json!({"incumbent":[parent,leader],"recent":rows}),
+                    &options,
+                    maxima,
+                    &c.direction,
+                );
+                match timeout_at(search_until, choice).await {
+                    Ok(selected) => selected?,
+                    Err(_) => break,
+                }
             } else {
                 0
             };
@@ -494,13 +517,28 @@ impl Worker {
                 grid.encode(&values)? == point,
                 "Unrepresentable grid coordinate"
             );
-            let score = snap.proposal(&values).await?;
+            let measured = timeout_at(search_until, snap.proposal(&values)).await;
+            let (score, error) = match measured {
+                Err(_) => (
+                    None,
+                    Some("Proposal out of time. Score withheld.".to_owned()),
+                ),
+                Ok(Err(cause)) => return Err(cause),
+                Ok(Ok(Some((score, m))))
+                    if regressions(&floors, &reference_metrics, &m)?.is_empty() =>
+                {
+                    (Some(score), None)
+                }
+                Ok(Ok(Some(_))) => (
+                    None,
+                    Some("Development criterion regressed. Score withheld.".to_owned()),
+                ),
+                Ok(Ok(None)) => (None, Some("Validation failed. Score withheld.".to_owned())),
+            };
             state.trials.push(Trial {
                 point: point.clone(),
                 score,
-                error: score
-                    .is_none()
-                    .then(|| "Validation failed. Score withheld.".to_owned()),
+                error,
                 parent: parent_id,
                 choice,
                 policy: Some(active),
@@ -508,8 +546,15 @@ impl Worker {
             });
             let index = state.trials.len();
             let Some(score) = score else {
+                progress.observe(false);
                 save(path, state)?;
-                eprintln!("attempt {index}   validation failed, score withheld");
+                eprintln!(
+                    "attempt {index}   {}",
+                    state.trials[index - 1]
+                        .error
+                        .as_deref()
+                        .unwrap_or("Score withheld")
+                );
                 continue;
             };
             let improved = better(&c.direction, score, leader);
@@ -543,7 +588,7 @@ impl Worker {
             let values = grid.decode(&state.trials[i - 1].point);
             let (reference, a) = snap.baseline(true).await?;
             let (confirmation, b) = snap.measure(&values, true).await?;
-            let failed = regressions(&c.confirmation.guards, &a, &b)?;
+            let failed = regressions(&c.guards(true), &a, &b)?;
             let decision = if !failed.is_empty() || better(&c.direction, reference, confirmation) {
                 "regression"
             } else if reference == confirmation {
@@ -587,6 +632,31 @@ mod tests {
         assert_eq!(g.encode(&[0.3, 15.]).unwrap(), vec![6, 2]);
         assert!(g.encode(&[0.31, 15.]).is_err());
         assert!(Grid(vec![[0., 1., 0.7]]).limits().is_err());
+    }
+    #[test]
+    fn guards_use_decimal_boundaries() {
+        for (start, end, tolerance, passes) in [
+            (0.8, 0.7, 0.1, true),
+            (0.8, 0.6999999999999998, 0.1, false),
+            (0.3, 0.19999999999999998, 0.1, false),
+            (0.1, -0.2, 0.3, true),
+            (1., -5e-324, 1., false),
+            (1e-7, 9e-8, 1e-8, true),
+        ] {
+            for (direction, a, b) in [("min", end, start), ("max", start, end)] {
+                let guards = [Guard {
+                    metric: "v".into(),
+                    direction: direction.into(),
+                    tolerance,
+                }];
+                let losses = regressions(&guards, &json!({"v":a}), &json!({"v":b})).unwrap();
+                assert_eq!(
+                    losses.is_empty(),
+                    passes,
+                    "{direction} {a} to {b} within {tolerance}"
+                );
+            }
+        }
     }
     #[test]
     fn guards_block_regressions() {

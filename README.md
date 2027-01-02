@@ -81,15 +81,15 @@ For a numeric policy you are prepared to disclose, add `--include-points` to tha
 
 | Requirement | [CLI](https://github.com/aptllm/aptllm-cli) | Bun runner | Native Rust worker |
 | --- | --- | --- | --- |
-| Source | Working tree or paired Git base | Committed root or named manifest | Committed named manifest |
+| Source | Working tree or paired Git base | Committed root or named manifest | Committed root or named manifest |
 | Validate before measurement | Yes | Yes | Yes |
-| Solution | Single file or profile with several files | One text file | One numeric JSON array |
+| Solution | Single file or profile with several files | One text file | One JSON number or numeric array |
 | Profile, shared inputs or datasets | Yes | Use CLI | Use CLI |
-| Composite criteria | Yes | Yes | Use CLI |
+| Composite criteria, subjects and required receipts | Yes | Yes | Yes |
 | Repeated seeds or guard status | Yes | Use CLI | Use CLI |
 | Search | External edits | Proposal command or numeric strategy | Numeric grid |
 | Confirmation | Check separately per project | Paired campaign | Required paired evaluation |
-| Review output | Paired scores, checks and a replay command | Local numeric JSON patch and review preview | Local numeric array patch and review preview |
+| Review output | Paired scores, checks and a replay command | Local text patch and review preview | Local numeric patch and review preview |
 
 Use the current runner for challenges with a validation command. Earlier versions could skip it. Both workers run each check on a fresh copy of the same candidate and fixed inputs before scoring. Invalid attempts consume budget and receive no score. Changing the command changes the benchmark fingerprint. Validation never sees proposal-only or extra confirmation files. An old unvalidated journal cannot be relabelled as validated. Use a fresh native `--series` and repeat the search. Before proposing a patch, verify the final diff with `aptllm --challenge NAME compare --base HEAD`, test the production caller and run the owning package's normal checks.
 
@@ -115,11 +115,19 @@ A series retains an atomic journal at `.aptllm/native/REVISION/CHALLENGE/SERIES.
 
 Each measurement uses the declared evaluator and files from Git HEAD in a disposable directory. Confirmation receives additional declared inputs. Two evaluations are reserved for the reference and best new development gain. A tie, guard regression or missing confirmation cannot produce a passing result. These checks run on the same machine. Inspect the result and replay before adoption. Trust the repository before running its programs. Temporary directories do not sandbox malicious code.
 
-The initial native interface supports `challenges/NAME/aptllm.json` with a single numeric score, numeric JSON array solution and explicit confirmation rule. Use a `bounds` field or supply `--bounds` as JSON triples of minimum, maximum and step. Composite criteria, repeated seeds, external subjects, custom receipt schemas remain outside the native interface. CLI settings include `--repo`, `--port`, and `--policy '[25,30]'` for the proposal radius and percentage of global samples. Use separate trusted checkouts when testing concurrent work.
+For a native search, use `--challenge default` for a root `aptllm.json` or `--challenge NAME` for `challenges/NAME/aptllm.json`. Declare `bounds` or supply `--bounds` as triples of minimum, maximum and step. A single number stays a number when measured, replayed and exported. Use the CLI for repeated seeds, multiple editable files or a data profile.
+
+A development gain must preserve every scoring criterion, including zero-weight floors. A held-out guard may allow a loss up to its printed decimal tolerance for the same metric and direction. Hard minimums and maximums apply throughout. Both workers check declared receipt schemas before accepting a score.
+
+Paired search reserves two evaluations and at least 20% of the time for confirmation. Small jobs reserve the same fraction of time as those two evaluations take from the evaluation budget. Budget for both validation and measurement. If a proposal runs out of time, review the last confirmed result before retrying. Rejected proposals count toward the adaptive worker's next exploration step, including across restarts.
+
+Bun remeasures the starting point, skips previously scored proposals for the same checkout and benchmark, and keeps the strongest known search parent until a better one appears. The reported winner must have been measured in the current job. When a server requests a paired summary, the worker sends the two confirmation scores and number of failed checks. Guard values, source and logs stay local. Built-in ranking jobs send weights for separate verification.
+
+Use separate trusted checkouts for concurrent work. On macOS and Linux, worker processes in the same process group are stopped even after the parent exits. Run trusted tools inside an isolated environment without credentials. A process can leave a group.
 
 ## Review a worker's patch
 
-Both workers keep drafts local. A `draft-ready` result means the worker replayed a gain on its development and confirmation inputs. It still needs independent review. Before opening a pull request, inspect the three files in the output directory.
+Both workers keep drafts local. Bun can draft a single UTF-8 source edit up to 256 KiB from a project proposer. Use a new output directory. Review the patch before applying it. Treat source as untrusted, including any instructions in comments. A `draft-ready` result means the worker replayed a gain on its development and confirmation inputs. It still needs independent review. Before opening a pull request, inspect the three files in the output directory.
 
 | File | What to check |
 | --- | --- |

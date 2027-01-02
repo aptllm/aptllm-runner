@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { checkCandidate, checkContract } from "./contract.js";
+import { challengeJSON, checkCandidate, checkContract } from "./contract.js";
 
 export const hash = (text) => createHash("sha256").update(text).digest("hex");
 export function check(value, message) {
@@ -97,7 +97,7 @@ export function load(root, challenge) {
       : "challenges/" + challenge + "/aptllm.json",
   );
   check(manifest.length <= 1048576, "Manifest exceeds 1 MiB");
-  const c = JSON.parse(manifest);
+  const c = challengeJSON(manifest);
   checkContract(c, challenge);
   const proposals = c.proposalInputs ?? [];
   const all = [c.solution, ...c.inputs, ...proposals];
@@ -186,6 +186,13 @@ export function score(c, data, guards = []) {
   check(Number.isFinite(total), "Invalid composite");
   return total;
 }
+export function holdsCriteria(c, base, current) {
+  return (c.criteria ?? []).every(({ name, direction }) =>
+    direction === "max"
+      ? current?.[name] >= base?.[name]
+      : current?.[name] <= base?.[name],
+  );
+}
 // rustup otherwise looks for toolchains under the empty evaluation HOME.
 function evaluatorPath(c) {
   if (c.inputs.some((path) => path.endsWith(".rs"))) {
@@ -202,6 +209,44 @@ function evaluatorPath(c) {
   }
   return process.env.PATH;
 }
+// Keep the staged program and its ordinary child processes in one POSIX
+// group. A compiler may outlive a successful parent as well as a timeout.
+// This cleans up trusted tools. It cannot isolate an untrusted checkout.
+export function runTool(
+  program,
+  args,
+  { cwd, env, timeout, input, maxBuffer },
+) {
+  const grouped = process.platform !== "win32";
+  const stop = performance.now() + timeout;
+  const child = Bun.spawnSync([program, ...args], {
+    cwd,
+    env,
+    timeout,
+    maxBuffer,
+    detached: grouped,
+    killSignal: "SIGKILL",
+    stdin: input ? Buffer.from(input) : "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (grouped && Number.isSafeInteger(child.pid) && child.pid > 1) {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch (error) {
+      if (error.code !== "ESRCH")
+        throw Error("Could not stop the tool's process group");
+    }
+  }
+  check(performance.now() <= stop, "Tool timed out");
+  check(
+    child.stdout.length <= maxBuffer && child.stderr.length <= maxBuffer,
+    "Tool output exceeded limit",
+  );
+  check(child.success, "Tool exited unsuccessfully");
+  return child.stdout;
+}
+
 export function command(snapshot, candidate, deadline, prompt) {
   checkCandidate(snapshot, candidate);
   if (!prompt && snapshot.c.validate) {
@@ -249,14 +294,12 @@ function staged(snapshot, candidate, deadline, prompt, validating) {
       Math.min(c.timeoutMs, deadline - performance.now()),
     );
     check(timeout > 0, "Time budget exhausted");
-    const output = execFileSync(program, args, {
+    const output = runTool(program, args, {
       cwd: dir,
       env,
       timeout,
-      killSignal: "SIGKILL",
       maxBuffer: 1048576,
       input: prompt ? JSON.stringify(prompt) : "",
-      stdio: ["pipe", "pipe", "pipe"],
     });
     check(performance.now() <= deadline, "Time budget exhausted");
     if (!validating) return JSON.parse(output);
@@ -286,6 +329,18 @@ export function journal(file) {
           "SELECT coalesce(max(json_extract(body,'$.attempt')),0) n FROM trials WHERE scope=? AND json_extract(body,'$.task')=?",
         )
         .get(scope, task).n;
+    },
+    // Inspect digests alone. A history can hold large candidates and receipts.
+    measured(scope) {
+      const digests = new Set();
+      for (const row of db
+        .query(
+          "SELECT json_extract(body,'$.digest') AS digest FROM trials WHERE scope=? AND json_extract(body,'$.score') IS NOT NULL",
+        )
+        .iterate(scope)) {
+        if (row.digest) digests.add(row.digest);
+      }
+      return digests;
     },
     leader(scope, direction) {
       const order = direction === "max" ? "DESC" : "ASC";
@@ -360,14 +415,18 @@ export function experiment(snapshot, store, options) {
     deadline = start + seconds * 1000;
   let best = null,
     baseline = null,
+    baselineMetrics,
     count = 0;
   const incumbent = from ? undefined : store.leader(scope, c.direction);
-  const seen = new Set();
+  const seen = store.measured(scope);
   let validProposals = 0;
   for (let i = 0; i < evaluations && performance.now() < deadline; i++) {
+    // History guides every proposal. Only a measurement from this job can
+    // become its winner. Always measure the requested starting point afresh.
     const parent =
-      i === 1 &&
+      i > 0 &&
       incumbent &&
+      holdsCriteria(c, baselineMetrics, incumbent.metrics) &&
       (c.direction === "max"
         ? incumbent.score > best.score
         : incumbent.score < best.score)
@@ -440,13 +499,20 @@ export function experiment(snapshot, store, options) {
       } catch {
         /* Free-form solutions are excluded from numeric memory. */
       }
-      check(!seen.has(trial.digest), "Duplicate candidate");
+      if (i) check(!seen.has(trial.digest), "Duplicate candidate");
       seen.add(trial.digest);
       const result = command(snapshot, candidate, deadline);
       trial.metrics = result.metrics;
       trial.receipt = result.receipt;
       trial.score = score(c, result);
-      if (i) validProposals++;
+      if (!i) baselineMetrics = trial.metrics;
+      if (i) {
+        check(
+          holdsCriteria(c, baselineMetrics, trial.metrics),
+          "Development criterion regressed",
+        );
+        validProposals++;
+      }
       if (i === 0 && options.expected !== undefined)
         check(trial.score === options.expected, "Checkpoint score changed");
     } catch (e) {

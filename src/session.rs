@@ -1,6 +1,4 @@
-use crate::{
-    Args, Journal, Snapshot, Worker, better, head, regressions, save, snapshot::numeric_json,
-};
+use crate::{Args, Journal, Snapshot, Worker, better, head, regressions, save};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,7 +28,7 @@ pub async fn local(args: &Args, worker: &mut Worker) -> Result<()> {
         }
         let review = timeout(
             Duration::from_secs(args.seconds),
-            worker.search(args.evaluations, None, None),
+            worker.search(args.evaluations, args.seconds, None, None),
         )
         .await
         .context("Cycle timed out")??;
@@ -90,8 +88,8 @@ async fn replay(
     let point: Vec<f64> = serde_json::from_value(review["candidate"].clone())?;
     let winner = review["winner"].as_u64().context("Missing winner")?;
     ensure!(head(root)? == *revision, "Checkout changed");
-    let (base, _) = snap.baseline(false).await?;
-    let (best, _) = snap.measure(&point, false).await?;
+    let (base, baseline_metrics) = snap.baseline(false).await?;
+    let (best, proposal_metrics) = snap.measure(&point, false).await?;
     let (reference, a) = snap.baseline(true).await?;
     let (score, b) = snap.measure(&point, true).await?;
     let confirmation = &review["confirmation"];
@@ -103,7 +101,8 @@ async fn replay(
             && confirmation["reference"].as_f64() == Some(reference)
             && confirmation["score"].as_f64() == Some(score)
             && confirmation["metrics"] == json!([a, b])
-            && regressions(&c.confirmation.guards, &a, &b)?.is_empty(),
+            && regressions(&c.guards(false), &baseline_metrics, &proposal_metrics)?.is_empty()
+            && regressions(&c.guards(true), &a, &b)?.is_empty(),
         "Draft replay changed"
     );
     let name = &c.solution;
@@ -113,7 +112,7 @@ async fn replay(
         .output()?;
     ensure!(original.status.success(), "Missing solution");
     let temp = tempfile::tempdir()?;
-    let candidate = numeric_json(&point)?;
+    let candidate = snap.numeric_json(&point)?;
     for (side, content) in [("a", &original.stdout[..]), ("b", candidate.as_bytes())] {
         let path = temp.path().join(side).join(name);
         fs::create_dir_all(path.parent().unwrap())?;

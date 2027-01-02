@@ -1,10 +1,49 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
-import { check, command, experiment, hash, score } from "./engine.js";
-import { checkConfirmation } from "./contract.js";
+import {
+  check,
+  command,
+  experiment,
+  hash,
+  score,
+  holdsCriteria,
+} from "./engine.js";
+import { checkCandidate, checkConfirmation } from "./contract.js";
+
+// Compare the decimal spellings of finite scores. Align their integer
+// coefficients before subtracting, including the limit, so neither an
+// intermediate binary rounding nor an epsilon can move a decision boundary.
+function decimalDifference(left, right, limit = 0) {
+  const terms = [left, right, limit].map((number) => {
+    if (!Number.isFinite(number)) throw Error("Expected finite decimal values");
+    const [mantissa, exp = "0"] = String(number).split("e");
+    const [whole, part = ""] = mantissa.split(".");
+    return {
+      coefficient: BigInt(whole + part),
+      power: Number(exp) - part.length,
+    };
+  });
+  // Number#toString keeps these powers bounded even for subnormals.
+  const power = Math.min(...terms.map((term) => term.power));
+  const [a, b, boundary] = terms.map(
+    (term) => term.coefficient * 10n ** BigInt(term.power - power),
+  );
+  const delta = a - b;
+  return {
+    value: Number(String(delta) + "e" + power),
+    order: delta < boundary ? -1 : delta > boundary ? 1 : 0,
+  };
+}
 
 function better(direction, a, b) {
   return direction === "max" ? a > b : a < b;
@@ -30,13 +69,26 @@ export function prepare(snapshot) {
     inputs: [...snapshot.c.inputs, ...inputs],
     evaluate: [...snapshot.c.evaluate, flag],
   };
-  return { ...snapshot, files, c, guards, validationInputs: snapshot.c.inputs };
+  const floors = [...guards];
+  for (const { name, direction } of c.criteria ?? []) {
+    if (!guards.some((g) => g.metric === name && g.direction === direction))
+      floors.push({ metric: name, direction });
+  }
+  return {
+    ...snapshot,
+    files,
+    c,
+    guards: floors,
+    validationInputs: snapshot.c.inputs,
+  };
 }
 
 function measure(snapshot, candidate, deadline) {
   const data = command(snapshot, candidate, deadline);
   const metrics = {};
-  for (const { metric } of snapshot.guards ?? []) {
+  for (const { metric } of snapshot.guards ??
+    snapshot.c.criteria?.map((x) => ({ metric: x.name })) ??
+    []) {
     check(
       Number.isFinite(data.metrics?.[metric]),
       "Missing guard metric " + metric,
@@ -51,7 +103,11 @@ export function compare(direction, baseline, candidate, guards) {
   for (const { metric, direction: dir, tolerance = 0 } of guards) {
     const a = baseline.metrics[metric],
       b = candidate.metrics[metric];
-    if ((dir === "max" ? a - b : b - a) > tolerance) regressions.push(metric);
+    const loss =
+      dir === "max"
+        ? decimalDifference(a, b, tolerance)
+        : decimalDifference(b, a, tolerance);
+    if (loss.order > 0) regressions.push(metric);
   }
   const state =
     better(direction, baseline.score, candidate.score) || regressions.length
@@ -85,6 +141,10 @@ export function campaign(snapshot, store, options, cycles = 1) {
   );
   const start = performance.now(),
     deadline = start + seconds * 1000;
+  // Keep at least a fifth of the wall clock for the held-out pair. A small
+  // job reserves a full share for each of the two confirmation measurements.
+  const searchUntil =
+    deadline - seconds * 1000 * Math.max(0.2, 2 / evaluations);
   const holdout = prepare(snapshot);
   let best,
     spent = 0,
@@ -93,7 +153,8 @@ export function campaign(snapshot, store, options, cycles = 1) {
   for (let i = 0; i < cycles; i++) {
     check(snapshot.head() === snapshot.revision, "Checkout revision changed");
     const budget = Math.floor((evaluations - 2 - spent) / (cycles - i));
-    const remaining = (deadline - performance.now()) / 1000;
+    const remaining = (searchUntil - performance.now()) / 1000;
+    if (best && remaining <= 0) break;
     check(remaining > 0, "Time budget exhausted");
     const r = experiment(snapshot, store, {
       ...options,
@@ -101,7 +162,7 @@ export function campaign(snapshot, store, options, cycles = 1) {
       seconds: remaining,
       evaluations: budget,
     });
-    check(r.validProposals > 0, "No valid proposals in cycle");
+    check(r.validProposals > 0 || valid > 0, "No valid proposals in cycle");
     check(
       !best || best.baseline === r.baseline,
       "Development baseline changed between cycles",
@@ -122,6 +183,8 @@ export function campaign(snapshot, store, options, cycles = 1) {
     scope,
     jobs,
     assignment: options.job,
+    metric: snapshot.c.metric,
+    direction: snapshot.c.direction,
     winner: best.winner,
     revision: snapshot.revision,
     benchmark: snapshot.benchmark,
@@ -151,11 +214,13 @@ function reviewPreview(snapshot, holdout, candidate) {
     "Expected a named challenge and a pinned revision and benchmark",
   );
   const { flag, inputs = [] } = c.confirmation;
-  const guards = holdout.guards.map(({ metric, direction, tolerance = 0 }) => ({
-    metric,
-    direction,
-    tolerance,
-  }));
+  const guards = (c.confirmation.guards ?? []).map(
+    ({ metric, direction, tolerance = 0 }) => ({
+      metric,
+      direction,
+      tolerance,
+    }),
+  );
   const h = createHash("sha256").update(
     JSON.stringify([
       "aptllm-local-confirmation-v1",
@@ -249,28 +314,26 @@ export function draft(snapshot, store, scope, id, out, seconds) {
   );
   const file = snapshot.c.solution;
   check(
-    out &&
-      /^[a-zA-Z0-9][a-zA-Z0-9_./-]*\.json$/.test(file) &&
-      file.split("/").every((p) => p && !p.startsWith(".")),
-    "Expected output directory and a numeric JSON solution",
+    typeof file === "string" &&
+      /^[a-zA-Z0-9][a-zA-Z0-9_. /-]*$/.test(file) &&
+      file.split("/").every((p) => p && !p.startsWith(".") && p.trim() === p),
+    "Expected a tracked, single-file solution path",
   );
-  for (const raw of [snapshot.original, t.candidate]) {
-    const value = JSON.parse(raw);
-    check(
-      Number.isFinite(value) ||
-        (Array.isArray(value) &&
-          value.length > 0 &&
-          value.length <= 64 &&
-          value.every(Number.isFinite)),
-      "Only numeric JSON solutions may be drafted",
-    );
-  }
+  check(
+    out && !lstatSync(out, { throwIfNoEntry: false }),
+    "Choose a new output directory",
+  );
+  // Use the same UTF-8, size and optional grid checks on replay as in search.
+  checkCandidate(snapshot, snapshot.original);
+  checkCandidate(snapshot, t.candidate);
   const deadline = performance.now() + seconds * 1000;
   const holdout = prepare(snapshot);
+  const base = measure(snapshot, snapshot.original, deadline);
+  const proposal = measure(snapshot, t.candidate, deadline);
   check(
-    measure(snapshot, snapshot.original, deadline).score ===
-      e.development.baseline &&
-      measure(snapshot, t.candidate, deadline).score === e.development.best,
+    base.score === e.development.baseline &&
+      proposal.score === e.development.best &&
+      holdsCriteria(snapshot.c, base.metrics, proposal.metrics),
     "Development replay changed",
   );
   const pair = confirm(holdout, snapshot.original, t.candidate, deadline);
@@ -296,7 +359,10 @@ export function draft(snapshot, store, scope, id, out, seconds) {
       execFileSync(
         "git",
         [
+          "-c",
+          "core.autocrlf=false",
           "diff",
+          "--no-color",
           "--no-index",
           "--no-prefix",
           "--no-ext-diff",
@@ -306,7 +372,7 @@ export function draft(snapshot, store, scope, id, out, seconds) {
           "a/" + file,
           "b/" + file,
         ],
-        { cwd: dir, stdio: "pipe" },
+        { cwd: dir, stdio: "pipe", timeout: 10000, maxBuffer: 2097152 },
       );
     } catch (err) {
       if (err.status !== 1) throw err;
@@ -322,48 +388,64 @@ export function draft(snapshot, store, scope, id, out, seconds) {
       validation: validated ? "passed" : "undeclared",
       preview,
     };
-    mkdirSync(out, { mode: 0o700 });
-    writeFileSync(join(out, "candidate.patch"), patch);
-    writeFileSync(
-      join(out, "review.json"),
-      JSON.stringify(evidence, null, 2) + "\n",
-    );
-    writeFileSync(
-      join(out, "PR.md"),
-      [
-        "Update " + file,
-        "",
-        "Base `" + e.revision + "` · benchmark `" + e.benchmark + "`",
-        "",
-        "Development moved from " +
-          e.development.baseline +
-          " to " +
-          e.development.best +
-          ".",
-        "Confirmation moved from " +
-          e.baseline.score +
-          " to " +
-          e.candidate.score +
-          ".",
-        "",
-        validated
-          ? "Required validation passed for the base and the edit on both replays."
-          : "No validation command was declared. Check correctness separately.",
-        "",
-        "### Review this edit",
-        "",
-        "In a clean checkout of the base commit, inspect and apply `candidate.patch`. Preview with AptLLM CLI v0.15.0 or later.",
-        "",
-        "```sh",
-        preview.command,
-        "```",
-        "",
-        "Match both file hashes to `review.json`. Inspect the evaluator and run the project tests, including a test that would catch a shortcut. Review the budget before running the returned plan in isolation.",
-        "",
-        "Attempt `" + id + "`. Independent review is still required.",
-        "",
-      ].join("\n"),
-    );
+    // Write and flush the complete packet on the destination filesystem.
+    // A failed replay or short write must never expose a partial review.
+    const stage = mkdtempSync(join(dirname(out), ".review-"));
+    try {
+      const persist = (name, bytes) =>
+        writeFileSync(join(stage, name), bytes, {
+          flag: "wx",
+          mode: 0o600,
+          flush: true,
+        });
+      persist("candidate.patch", patch);
+      persist("review.json", JSON.stringify(evidence, null, 2) + "\n");
+      persist(
+        "PR.md",
+        [
+          "Update " + file,
+          "",
+          "Base `" + e.revision + "` · benchmark `" + e.benchmark + "`",
+          "",
+          "Development moved from " +
+            e.development.baseline +
+            " to " +
+            e.development.best +
+            ".",
+          "Confirmation moved from " +
+            e.baseline.score +
+            " to " +
+            e.candidate.score +
+            ".",
+          "",
+          validated
+            ? "Required validation passed for the base and the edit on both replays."
+            : "No validation command was declared. Check correctness separately.",
+          "",
+          "### Review this edit",
+          "",
+          "In a clean checkout of the base commit, inspect and apply `candidate.patch`. Preview with AptLLM CLI v0.15.0 or later.",
+          "",
+          "```sh",
+          preview.command,
+          "```",
+          "",
+          "Match both file hashes to `review.json`. Inspect the evaluator and run the project tests, including a test that would catch a shortcut. Review the budget before running the returned plan in isolation.",
+          "",
+          "Attempt `" + id + "`. Independent review is still required.",
+          "",
+        ].join("\n"),
+      );
+      check(snapshot.head() === snapshot.revision, "Checkout revision changed");
+      check(
+        !lstatSync(out, { throwIfNoEntry: false }),
+        "Choose a new output directory",
+      );
+      renameSync(stage, out);
+    } catch (error) {
+      rmSync(stage, { recursive: true, force: true });
+      throw error;
+    }
     return { out, winner: id, state: "draft-ready" };
   } finally {
     rmSync(dir, { recursive: true, force: true });

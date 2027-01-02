@@ -206,3 +206,128 @@ test("past observations are available across trials and the strategy cannot chan
   expect(() => adapter({ model: "test" }, undefined, s)).toThrow();
   store.close();
 });
+
+test("later cycles keep the best parent but report only scores measured in the new cycle", () => {
+  for (const direction of ["min", "max"]) {
+    const store = journal(":memory:");
+    try {
+      const sign = direction === "min" ? -1 : 1;
+      const parents = [];
+      const proposals = [7, 6, 1, 2, 8, 9];
+      const s = {
+        ...snapshot,
+        original: "0",
+        c: { ...snapshot.c, direction },
+        strategy: {
+          propose({ parent, attempt }) {
+            parents.push(parent);
+            return {
+              candidate: String(sign * proposals[attempt - 1]),
+              hypothesis: "change",
+            };
+          },
+        },
+      };
+      const first = experiment(s, store, { ...opts, evaluations: 3 });
+      const partial = experiment(s, store, {
+        ...opts,
+        offset: 2,
+        evaluations: 3,
+      });
+      expect(parents.slice(1).map((p) => p.id)).toEqual([
+        first.winner,
+        first.winner,
+        first.winner,
+      ]);
+      expect(partial.baseline).toBe(0);
+      expect(partial.best).toBe(sign * 2);
+      expect(partial.winner).not.toBe(first.winner);
+      const next = experiment(s, store, { ...opts, offset: 4, evaluations: 3 });
+      expect(parents[4].id).toBe(first.winner);
+      expect(parents[5].score).toBe(sign * 8);
+      expect(next.best).toBe(sign * 9);
+    } finally {
+      store.close();
+    }
+  }
+});
+
+test("a restart skips previously measured proposals, while explicit replays stay possible", () => {
+  const dir = mkdtempSync(join(tmpdir(), "resume-"));
+  const path = join(dir, "journal.sqlite");
+  let store = journal(path);
+  try {
+    const first = experiment(snapshot, store, { ...opts, evaluations: 2 });
+    store.close();
+    store = journal(path);
+    const repeated = experiment(snapshot, store, { ...opts, evaluations: 2 });
+    expect(repeated.validProposals).toBe(0);
+    expect(repeated.best).toBe(2);
+    expect(store.history(opts.scope).at(-1)).toMatchObject({
+      error: "Duplicate candidate",
+      score: null,
+    });
+    const replay = store.get(opts.scope, first.winner);
+    expect(
+      experiment(snapshot, store, { ...opts, evaluations: 1, from: replay })
+        .best,
+    ).toBe(1);
+    expect(
+      experiment(snapshot, store, {
+        ...opts,
+        scope: "different",
+        evaluations: 2,
+      }).best,
+    ).toBe(1);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.if(process.platform !== "win32")(
+  "evaluation cleans up child workers on success, timeout and failed validation",
+  async () => {
+    const { existsSync } = await import("node:fs");
+    const root = mkdtempSync(join(tmpdir(), "runner-family-"));
+    try {
+      for (const phase of ["success", "timeout", "validation"]) {
+        const signal = join(root, phase);
+        const leaf =
+          "setTimeout(() => require('node:fs').writeFileSync(" +
+          JSON.stringify(signal) +
+          ", 'orphan'), 700)";
+        const run = [
+          process.execPath,
+          "--no-env-file",
+          "-e",
+          'Bun.spawn([process.execPath, "--no-env-file", "-e", ' +
+            JSON.stringify(leaf) +
+            '], {stdin:"ignore",stdout:"ignore",stderr:"ignore"}).unref();' +
+            (phase === "success"
+              ? "console.log(JSON.stringify({score:7}))"
+              : phase === "validation"
+                ? "process.exit(2)"
+                : "setTimeout(()=>{},5000)"),
+        ];
+        const c = {
+          ...snapshot.c,
+          ...(phase === "validation" ? { validate: run } : { evaluate: run }),
+          timeoutMs: 350,
+        };
+        const runOnce = () =>
+          command({ ...snapshot, c }, "2", performance.now() + 4000);
+        if (phase === "success") expect(runOnce().score).toBe(7);
+        else expect(runOnce).toThrow();
+      }
+      await Bun.sleep(1000);
+      expect(
+        ["success", "timeout", "validation"].filter((p) =>
+          existsSync(join(root, p)),
+        ),
+      ).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);

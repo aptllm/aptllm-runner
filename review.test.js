@@ -1,5 +1,11 @@
 import { test, expect } from "bun:test";
-import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -220,4 +226,187 @@ test("a retained snapshot cannot add the confirmation switch twice or use both s
   expect(() => prepare(holdout)).toThrow(/confirmation.*evaluate/i);
   snapshot.c.evaluate.push("--confirmation");
   expect(() => prepare(snapshot)).toThrow(/confirmation.*evaluate/i);
+});
+
+test("paired jobs disclose aggregate confirmation only to an accepting server and verify the receipt", async () => {
+  const { work } = await import("./hosted.js");
+  const { hash } = await import("./engine.js");
+  const snap = { ...fixture(), paired: true };
+  const task = "reduce";
+  const idea = hash(task);
+  const reports = [];
+  async function run(support, wrong = false) {
+    const store = journal(":memory:");
+    const api = async (method, payload) => {
+      switch (method) {
+        case "runner_claim":
+          return {
+            acceptsConfirmation: support,
+            assignment: {
+              id: crypto.randomUUID(),
+              lease: crypto.randomUUID(),
+              numeric: false,
+              checkpoint: null,
+              seconds: 10,
+              evaluations: 4,
+              expires: Date.now() + 30000,
+            },
+          };
+        case "context":
+          return {
+            benchmark: snap.benchmark,
+            github: { revision: snap.revision },
+            ideas: [{ id: idea, task }],
+          };
+        case "brief":
+          return {
+            solution: snap.c.solution,
+            revision: snap.revision,
+            recommendation: { claim: { idea } },
+          };
+        case "runner_report":
+          reports.push(payload.result);
+          return wrong
+            ? {
+                ...payload.result,
+                reportedConfirmation: {
+                  reference: 10,
+                  score: 8,
+                  failedGuards: 0,
+                },
+              }
+            : payload.result;
+      }
+    };
+    try {
+      return await work(
+        api,
+        snap,
+        store,
+        "local",
+        { workspace: "one", project: "read", challenge: "default" },
+        options,
+      );
+    } finally {
+      store.close();
+    }
+  }
+  expect((await run(true)).state).toBe("completed");
+  expect(reports[0].reportedConfirmation).toEqual({
+    reference: 10,
+    score: 9,
+    failedGuards: 0,
+  });
+  expect(JSON.stringify(reports[0])).not.toMatch(
+    /cost|candidate|secret|metrics/,
+  );
+  expect((await run(undefined)).state).toBe("completed");
+  expect("reportedConfirmation" in reports[1]).toBe(false);
+  await expect(run(true, true)).rejects.toThrow(/confirmation receipt/i);
+});
+
+test("a text solution becomes a replayed, single-file patch with its exact original bytes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "text-review-"));
+  const store = journal(":memory:");
+  const snap = fixture();
+  snap.original = "export const cost = 3;\r\n";
+  snap.c.solution = "src/implementation.mjs";
+  snap.c.evaluate = [
+    "bun",
+    "-e",
+    'const { cost } = await import("./src/implementation.mjs"); console.log(JSON.stringify({score:cost,metrics:{cost}}))',
+    "--",
+  ];
+  snap.c.validate = [
+    "bun",
+    "-e",
+    'if (!(await Bun.file("src/implementation.mjs").text()).includes("const cost")) process.exit(1)',
+  ];
+  const candidate = "export const cost = 1;\r\n";
+  snap.strategy = {
+    propose: () => ({ candidate, hypothesis: "fewer iterations" }),
+  };
+  try {
+    const run = campaign(snap, store, { ...options, evaluations: 4 });
+    const out = join(dir, "review");
+    expect(draft(snap, store, "test", run.winner, out, 10).state).toBe(
+      "draft-ready",
+    );
+    const review = JSON.parse(readFileSync(join(out, "review.json"), "utf8"));
+    expect(review.preview.baseSha256).toBe(hash(snap.original));
+    expect(review.preview.workingSha256).toBe(hash(candidate));
+    expect(review.replayValidations).toBe(4);
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    const source = join(dir, snap.c.solution);
+    mkdirSync(join(dir, "src"));
+    writeFileSync(source, snap.original);
+    execFileSync("git", ["apply", join(out, "candidate.patch")], {
+      cwd: dir,
+      stdio: "pipe",
+    });
+    expect(readFileSync(source, "utf8")).toBe(candidate);
+    writeFileSync(join(out, "PR.md"), "Reviewer notes");
+    expect(() => draft(snap, store, "test", run.winner, out, 10)).toThrow();
+    expect(readFileSync(join(out, "PR.md"), "utf8")).toBe("Reviewer notes");
+    for (const path of [
+      ".github/workflows/run.yml",
+      "src/../path",
+      "script\n.md",
+      "path/.git/x",
+    ]) {
+      const unsafe = { ...snap, c: { ...snap.c, solution: path } };
+      expect(() =>
+        draft(unsafe, store, "test", run.winner, join(dir, "unsafe"), 5),
+      ).toThrow(/solution path/);
+    }
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("guard equality uses the printed decimal loss on either side of zero", () => {
+  for (const [a, b, tolerance, passes] of [
+    [0.8, 0.7, 0.1, true],
+    [0.8, 0.6999999999999998, 0.1, false],
+    [0.3, 0.19999999999999998, 0.1, false],
+    [0.1, -0.2, 0.3, true],
+    [1, -5e-324, 1, false],
+    [1e-7, 9e-8, 1e-8, true],
+  ]) {
+    for (const direction of ["min", "max"]) {
+      const [m, n] = direction === "max" ? [a, b] : [b, a];
+      const decision = compare(
+        "max",
+        { score: 1, metrics: { value: m } },
+        { score: 2, metrics: { value: n } },
+        [{ metric: "value", direction, tolerance }],
+      );
+      expect(decision.state).toBe(passes ? "passed" : "regression");
+    }
+  }
+});
+
+test("paired search gives proposal tools a shorter deadline than confirmation", () => {
+  const snapshot = fixture(),
+    store = journal(":memory:");
+  const start = Date.now();
+  try {
+    let due;
+    snapshot.strategy = {
+      propose({ campaign }) {
+        due = campaign.deadline;
+        return { candidate: "6", hypothesis: "reduce" };
+      },
+    };
+    const result = campaign(snapshot, store, {
+      ...options,
+      evaluations: 4,
+      seconds: 6,
+    });
+    expect(result.review.state).toBe("passed");
+    expect(due).toBeLessThanOrEqual(start + 3200);
+  } finally {
+    store.close();
+  }
 });

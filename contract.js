@@ -1,3 +1,46 @@
+function decimalLimit(value) {
+  const [mantissa, exponent = "0"] = value.split(/[eE]/);
+  const [whole, fraction = ""] = mantissa.replace(/^-/, "").split(".");
+  const digits = (whole + fraction).replace(/^0+/, "");
+  if (!digits) return "0";
+  let end = digits.length;
+  while (digits[end - 1] === "0") end--;
+  const power = Number(exponent) - fraction.length + digits.length - end;
+  return (
+    (value.startsWith("-") ? "-" : "") + digits.slice(0, end) + "e" + power
+  );
+}
+
+export function challengeJSON(raw) {
+  const rounded = new WeakSet();
+  const manifest = JSON.parse(raw, function (key, value, context) {
+    if (
+      rounded.has(value) ||
+      (typeof value === "number" &&
+        (!Number.isFinite(value) ||
+          !context?.source ||
+          decimalLimit(context.source) !== decimalLimit(String(value))))
+    )
+      rounded.add(this);
+    return value;
+  });
+  for (const key of [
+    "bounds",
+    "confirmation",
+    "criteria",
+    "evaluate",
+    "seeds",
+    "volunteer",
+  ]) {
+    if (rounded.has(manifest?.[key]))
+      throw Error(
+        "A number in aptllm.json (" +
+          key +
+          ") would round. Use a finite decimal that round-trips exactly.",
+      );
+  }
+  return manifest;
+}
 // Keep the runner's supported subset explicit. A CLI execution profile can
 // include more files, environment, data or a different result selector.
 const argv = (v) =>
@@ -171,14 +214,39 @@ export function checkConfirmation(c, name = "default") {
 }
 
 const challengeFields = new Set([
-  "$schema", "metadata", "title", "objective", "ideas", "status", "direction",
-  "metric", "solution", "inputs", "evaluate", "timeoutMs", "validate", "tests",
-  "subjects", "receiptSchema", "volunteer", "criteria", "seeds", "propose",
-  "proposalInputs", "bounds", "confirmation",
+  "$schema",
+  "metadata",
+  "title",
+  "objective",
+  "ideas",
+  "status",
+  "direction",
+  "metric",
+  "solution",
+  "inputs",
+  "evaluate",
+  "timeoutMs",
+  "validate",
+  "tests",
+  "subjects",
+  "receiptSchema",
+  "volunteer",
+  "criteria",
+  "seeds",
+  "propose",
+  "proposalInputs",
+  "bounds",
+  "confirmation",
 ]);
 export function checkFields(manifest) {
-  if (Object.keys(manifest).some(key => !challengeFields.has(key) && !key.startsWith("x-")))
-    throw Error("Unknown challenge field. Use validate for tests and confirmation.guards for held-out checks. Move custom annotations into metadata or an x- field.");
+  if (
+    Object.keys(manifest).some(
+      (key) => !challengeFields.has(key) && !key.startsWith("x-"),
+    )
+  )
+    throw Error(
+      "Unknown challenge field. Use validate for tests and confirmation.guards for held-out checks. Move custom annotations into metadata or an x- field.",
+    );
 }
 
 export function checkContract(c, name) {

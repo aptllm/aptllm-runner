@@ -13,7 +13,7 @@ connectllm = { version = "=0.3.0", default-features = false, features = ["openai
 libc = "0.2"
 ryu-js = "1.0"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "time", "process", "io-util", "signal"] }
 sha2 = "0.11"

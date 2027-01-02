@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -13,7 +13,7 @@ use std::{
 use tokio::{io::AsyncReadExt, time::timeout};
 
 // Keep CLI guard key order when serializing the confirmation identity.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Guard {
     pub metric: String,
@@ -37,6 +37,9 @@ pub struct Challenge {
     pub direction: String,
     pub solution: String,
     pub volunteer: Option<Value>,
+    pub criteria: Option<Vec<crate::scoring::Criterion>>,
+    pub receipt_schema: Option<String>,
+    pub subjects: Option<Vec<crate::scoring::Subject>>,
     #[serde(default)]
     pub ideas: Vec<String>,
     inputs: Vec<String>,
@@ -53,6 +56,7 @@ pub struct Snapshot {
     name: String,
     pub c: Challenge,
     pub original: Vec<f64>,
+    scalar: bool,
     original_bytes: Vec<u8>,
     executable: HashSet<String>,
     files: Vec<(String, Vec<u8>, bool)>,
@@ -132,20 +136,40 @@ fn validate(path: &str) -> Result<()> {
     );
     Ok(())
 }
-pub fn numeric_json(point: &[f64]) -> Result<String> {
-    let numbers: Vec<Value> = point
-        .iter()
-        .map(|x| {
-            if x.fract() == 0. && x.abs() <= 9e15 {
-                Value::from(*x as i64)
-            } else {
-                Value::from(*x)
-            }
-        })
-        .collect();
-    Ok(serde_json::to_string(&numbers)?)
+struct JsNumbers;
+impl serde_json::ser::Formatter for JsNumbers {
+    fn write_f64<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        value: f64,
+    ) -> std::io::Result<()> {
+        writer.write_all(ryu_js::Buffer::new().format_finite(value).as_bytes())
+    }
 }
+
+fn values(bytes: &[u8], scalar: bool) -> Result<Vec<f64>> {
+    Ok(if scalar {
+        vec![serde_json::from_slice::<f64>(bytes)?]
+    } else {
+        serde_json::from_slice(bytes)?
+    })
+}
+
 impl Snapshot {
+    pub fn numeric_json(&self, point: &[f64]) -> Result<String> {
+        ensure!(
+            point.len() == self.original.len() && point.iter().all(|v| v.is_finite()),
+            "Invalid numeric solution"
+        );
+        let mut bytes = serde_json::Serializer::with_formatter(Vec::new(), JsNumbers);
+        if self.scalar {
+            point[0].serialize(&mut bytes)?;
+        } else {
+            point.serialize(&mut bytes)?;
+        }
+        Ok(String::from_utf8(bytes.into_inner())?)
+    }
+
     // Same length-delimited file sequence as the AptLLM GitHub importer.
     pub fn fingerprint(&self) -> Result<String> {
         let c = &self.c;
@@ -160,6 +184,21 @@ impl Snapshot {
             state.update(serde_json::to_vec(
                 &serde_json::json!({"validate": validate}),
             )?);
+        }
+        if let Some(subjects) = &c.subjects {
+            state.update(b"{\"subjects\":");
+            state.update(serde_json::to_vec(subjects)?);
+            state.update(b"}");
+        }
+        if let Some(schema) = &c.receipt_schema {
+            state.update(serde_json::to_vec(
+                &serde_json::json!({"receiptSchema":schema}),
+            )?);
+        }
+        if let Some(criteria) = &c.criteria {
+            let mut rows = serde_json::Serializer::with_formatter(Vec::new(), JsNumbers);
+            criteria.serialize(&mut rows)?;
+            state.update(rows.into_inner());
         }
         for (path, data, hidden) in &self.files {
             if !hidden {
@@ -177,16 +216,6 @@ impl Snapshot {
     // Match CLI v0.15.0, including JSON.stringify's formatting of fractional
     // tolerances, executable bits and the ordered bytes of the held-out inputs.
     pub fn confirmation_fingerprint(&self, benchmark: &str) -> Result<String> {
-        struct JsNumbers;
-        impl serde_json::ser::Formatter for JsNumbers {
-            fn write_f64<W: ?Sized + std::io::Write>(
-                &mut self,
-                writer: &mut W,
-                value: f64,
-            ) -> std::io::Result<()> {
-                writer.write_all(ryu_js::Buffer::new().format_finite(value).as_bytes())
-            }
-        }
         let rule = &self.c.confirmation;
         let executable: Vec<_> = self
             .c
@@ -223,8 +252,7 @@ impl Snapshot {
     pub fn load(root: &Path, name: &str) -> Result<Self> {
         validate(name)?;
         ensure!(
-            name != "default"
-                && name.len() <= 48
+            name.len() <= 48
                 && !name.starts_with('-')
                 && name
                     .bytes()
@@ -252,9 +280,15 @@ impl Snapshot {
             ensure!(size <= 8_388_608, "Oversize input");
             git(root, &["cat-file", "blob", &spec])
         };
-        let manifest = read(&format!("challenges/{name}/aptllm.json"))?;
+        let config = if name == "default" {
+            "aptllm.json".to_string()
+        } else {
+            format!("challenges/{name}/aptllm.json")
+        };
+        let manifest = read(&config)?;
         ensure!(manifest.len() <= 1_048_576, "Manifest exceeds 1 MiB");
         let raw: Value = serde_json::from_slice(&manifest)?;
+        crate::decimal::check_controls(&manifest)?;
         let help = format!(
             "Use aptllm --challenge {name} check and aptllm --challenge {name} compare --base HEAD"
         );
@@ -290,7 +324,7 @@ impl Snapshot {
             "Unknown challenge field. Use validate for tests and confirmation.guards for held-out checks. Move custom annotations into metadata or an x- field."
         );
         ensure!(valid_metadata(&raw), "Invalid challenge metadata. {help}");
-        for key in ["criteria", "seeds", "receiptSchema", "subjects", "tests"] {
+        for key in ["seeds", "tests"] {
             ensure!(
                 raw.get(key).is_none(),
                 "Unsupported scoring field {key}. {help}"
@@ -305,11 +339,18 @@ impl Snapshot {
                     .is_none_or(|v| v.is_array() && raw.get("volunteer").is_none()),
             "Unsupported execution profile, validation or status. {help}"
         );
-        let mut c: Challenge = serde_json::from_value(raw).map_err(|_| {
+        ensure!(
+            ["criteria", "subjects", "receiptSchema"]
+                .iter()
+                .all(|k| raw.get(*k).is_none_or(|v| !v.is_null())),
+            "Invalid scoring metadata"
+        );
+        let mut c: Challenge = serde_json::from_value(raw.clone()).map_err(|_| {
             anyhow::anyhow!(
                 "Invalid numeric challenge. Check confirmation.flag, inputs and guards. {help}"
             )
         })?;
+        c.validate_scoring(&raw)?;
         c.metric = c.metric.trim().into();
         ensure!(
             matches!(c.direction.as_str(), "min" | "max")
@@ -353,10 +394,7 @@ impl Snapshot {
         );
         // A numeric worker skips project proposers, but a declared proposal
         // input still cannot be held out from search.
-        let mut fixed = vec![
-            format!("challenges/{name}/aptllm.json"),
-            c.solution.to_ascii_lowercase(),
-        ];
+        let mut fixed = vec![config, c.solution.to_ascii_lowercase()];
         fixed.extend(
             c.inputs
                 .iter()
@@ -376,15 +414,20 @@ impl Snapshot {
         }
         let original_bytes = read(&c.solution)?;
         ensure!(original_bytes.len() <= 262144, "Oversize solution");
-        let original: Vec<f64> =
-            serde_json::from_slice(&original_bytes).context("Expected numeric JSON array")?;
+        let scalar = serde_json::from_slice::<Value>(&original_bytes)?.is_number();
+        let original =
+            values(&original_bytes, scalar).context("Expected a numeric JSON value or array")?;
+        ensure!(
+            (1..=64).contains(&original.len()),
+            "Expected 1 to 64 values"
+        );
         let mut paths = HashSet::from([c.solution.to_ascii_lowercase()]);
         let mut files = vec![];
-        let mut total = 0;
         for (holdout, list) in [(false, &c.inputs), (true, &c.confirmation.inputs)] {
+            let mut total = 0;
             for p in list {
                 ensure!(
-                    paths.insert(p.to_ascii_lowercase()) && paths.len() <= 129,
+                    paths.insert(p.to_ascii_lowercase()),
                     "Duplicate or excessive inputs"
                 );
                 let bytes = read(p)?;
@@ -395,7 +438,10 @@ impl Snapshot {
                         "Fixed inputs exceed 1 MiB per file or 8 MiB including the manifest"
                     );
                 }
-                ensure!(total <= 8_388_608, "Input budget exceeded");
+                ensure!(
+                    total + if holdout { 0 } else { original_bytes.len() } <= 8_388_608,
+                    "Input budget exceeded"
+                );
                 files.push((p.clone(), bytes, holdout));
             }
         }
@@ -405,6 +451,7 @@ impl Snapshot {
             c,
             original,
             original_bytes,
+            scalar,
             executable,
             files,
         })
@@ -416,15 +463,13 @@ impl Snapshot {
             .context("Baseline validation failed. Score withheld.")
     }
 
-    pub async fn proposal(&self, point: &[f64]) -> Result<Option<f64>> {
-        Ok(self
-            .checked(numeric_json(point)?.as_bytes(), false)
-            .await?
-            .map(|(score, _)| score))
+    pub async fn proposal(&self, point: &[f64]) -> Result<Option<(f64, Value)>> {
+        self.checked(self.numeric_json(point)?.as_bytes(), false)
+            .await
     }
 
     pub async fn measure(&self, point: &[f64], holdout: bool) -> Result<(f64, Value)> {
-        self.checked(numeric_json(point)?.as_bytes(), holdout)
+        self.checked(self.numeric_json(point)?.as_bytes(), holdout)
             .await?
             .context("Candidate validation failed. Score withheld.")
     }
@@ -433,8 +478,7 @@ impl Snapshot {
     // broken evaluator interrupts the run instead of ranking partial evidence.
     async fn checked(&self, candidate: &[u8], holdout: bool) -> Result<Option<(f64, Value)>> {
         if let Some(declared) = &self.c.bounds {
-            crate::Grid(declared.clone())
-                .encode(&serde_json::from_slice::<Vec<f64>>(candidate)?)?;
+            crate::Grid(declared.clone()).encode(&values(candidate, self.scalar)?)?;
         }
         if let Some(argv) = &self.c.validate {
             let (ok, _) = self
@@ -451,10 +495,7 @@ impl Snapshot {
             .context("Evaluation failed to run")?;
         ensure!(ok, "Evaluator failed: {}", self.c.evaluate[0]);
         let data: Value = serde_json::from_slice(&bytes)?;
-        let score = data["score"].as_f64().context("Expected a finite score")?;
-        if !score.is_finite() {
-            bail!("Nonfinite score")
-        }
+        let score = self.c.score(&data, holdout)?;
         Ok(Some((score, data["metrics"].clone())))
     }
 
@@ -485,9 +526,12 @@ impl Snapshot {
         if holdout {
             command.arg(&self.c.confirmation.flag);
         }
+        command.env_clear().env("LANG", "C");
+        if let Some(bin) = std::env::var_os("PMETAL_BIN") {
+            command.env("PMETAL_BIN", bin);
+        }
         let mut child = command
             .current_dir(tmp.path())
-            .env_clear()
             .env("HOME", tmp.path())
             .env("APTLLM_CHALLENGE", &self.name)
             .env("TMPDIR", tmp.path())

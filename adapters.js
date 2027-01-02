@@ -7,7 +7,7 @@ import {
   checkGrid,
   checkCandidate,
 } from "./contract.js";
-import { check, hash, score, command } from "./engine.js";
+import { check, hash, score, command, runTool } from "./engine.js";
 
 export function point(value) {
   const x = typeof value === "number" ? [value] : value;
@@ -152,10 +152,9 @@ export function adapter(v, modelKey, snapshot) {
           );
           check(timeout > 0, "No time remaining");
           const indices = JSON.parse(
-            execFileSync(process.execPath, ["--no-env-file", "memory.js"], {
+            runTool(process.execPath, ["--no-env-file", "memory.js"], {
               cwd: dir,
               timeout,
-              killSignal: "SIGKILL",
               env: { HOME: dir, TMPDIR: dir, PATH: process.env.PATH },
               input: JSON.stringify({
                 rows: history,
@@ -164,7 +163,6 @@ export function adapter(v, modelKey, snapshot) {
                 policy: memory.description.policy,
               }),
               maxBuffer: 4096,
-              stdio: ["pipe", "pipe", "pipe"],
             }),
           );
           check(
@@ -190,14 +188,12 @@ export function adapter(v, modelKey, snapshot) {
         let result;
         try {
           result = JSON.parse(
-            execFileSync(process.execPath, ["--no-env-file", "strategy.js"], {
+            runTool(process.execPath, ["--no-env-file", "strategy.js"], {
               cwd: dir,
               timeout,
               env: { HOME: dir, TMPDIR: dir, PATH: process.env.PATH },
-              killSignal: "SIGKILL",
               input: JSON.stringify(input),
               maxBuffer: 16384,
-              stdio: ["pipe", "pipe", "pipe"],
             }),
           );
         } catch {

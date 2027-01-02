@@ -50,7 +50,10 @@ export async function work(api, snapshot, store, scope, address, limits) {
   const target = { ...address, benchmark },
     active = { ...target, revision };
   check(snapshot.head() === revision, "Checkout revision changed");
-  const { assignment: j } = await api("runner_claim", { ...active, ...limits });
+  const { assignment: j, acceptsConfirmation } = await api("runner_claim", {
+    ...active,
+    ...limits,
+  });
   if (!j) return { state: "idle" };
   const { id, lease, checkpoint, evaluations, seconds, numeric } = j;
   check(
@@ -141,6 +144,14 @@ export async function work(api, snapshot, store, scope, address, limits) {
       best: r.best,
       weights: candidate,
     };
+    // No guard names, metric values, journal paths or candidate contents.
+    if (!numeric && acceptsConfirmation === true && review?.candidate) {
+      result.reportedConfirmation = {
+        reference: review.baseline.score,
+        score: review.candidate.score,
+        failedGuards: review.regressions.length,
+      };
+    }
   } catch (e) {
     reason = e.message.slice(0, 150);
   } finally {
@@ -154,6 +165,14 @@ export async function work(api, snapshot, store, scope, address, limits) {
     if (!e.retry) throw e;
     return send();
   });
+  check(receipt?.state === result.state, "Mismatched report receipt");
+  if (result.reportedConfirmation) {
+    for (const [name, value] of Object.entries(result.reportedConfirmation))
+      check(
+        receipt.reportedConfirmation?.[name] === value,
+        "Mismatched confirmation receipt",
+      );
+  }
   store.receipt(id, receipt);
   return { id, winner, reason, review, ...receipt };
 }
