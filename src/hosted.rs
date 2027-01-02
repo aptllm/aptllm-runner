@@ -326,7 +326,9 @@ async fn evaluate_job(
         job.checkpoint.is_none(),
         "Native jobs require a repository baseline"
     );
-    let numeric = worker.snap.c.volunteer.is_some() && worker.snap.c.direction == "max";
+    let numeric = worker.snap.c.volunteer.is_some()
+        && worker.snap.c.criteria.is_none()
+        && worker.snap.c.direction == "max";
     ensure!(numeric == job.numeric, "Scoring mode mismatch");
     reserve(api, worker, target, job, pending, path).await?;
     let axis = if args.hosted.idea_axes.is_empty() {
@@ -362,11 +364,20 @@ async fn evaluate_job(
     let start = Instant::now();
     let review = timeout(
         Duration::from_secs(job.seconds),
-        worker.search(job.evaluations, Some(&job.id.to_string()), axis),
+        worker.search(
+            job.evaluations,
+            job.seconds,
+            Some(&job.id.to_string()),
+            axis,
+        ),
     )
     .await
     .context("Assignment timed out")??;
     ensure!(review["proposals"] != 0, "Grid exhausted");
+    ensure!(
+        review["validProposals"] != 0,
+        "No proposal passed validation"
+    );
     let mut result = json!({"state":"completed","baseline":review["baseline"],"best":review["best"],"evaluations":review["evaluations"],"elapsedMs":start.elapsed().as_millis()});
     if numeric {
         let weights = match review["winner"].as_u64() {

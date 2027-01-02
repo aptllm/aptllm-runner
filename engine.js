@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
+import { challengeJSON, checkCandidate, checkContract } from "./contract.js";
 
 export const hash = (text) => createHash("sha256").update(text).digest("hex");
 export function check(value, message) {
@@ -36,6 +37,8 @@ export function fingerprint(c, files) {
   const h = createHash("sha256").update(
     JSON.stringify([c.solution, c.evaluate, c.direction, c.metric]),
   );
+  if (c.validate !== undefined)
+    h.update(JSON.stringify({ validate: c.validate }));
   if (c.subjects)
     h.update(
       JSON.stringify({
@@ -77,55 +80,69 @@ export function load(root, challenge) {
   );
   const head = () => git("rev-parse", "HEAD").toString().trim();
   const revision = head();
+  const executable = new Set();
   function read(file, sha = revision) {
     check(/^[0-9a-f]{40}$/.test(sha), "Invalid revision");
+    const entry = git("ls-tree", sha, "--", path(file)).toString();
     check(
-      /^100(644|755) blob /.test(
-        git("ls-tree", sha, "--", path(file)).toString(),
-      ),
+      /^100(644|755) blob /.test(entry),
       "Expected tracked regular file: " + file,
     );
+    if (sha === revision && entry.startsWith("100755 ")) executable.add(file);
     return git("cat-file", "blob", sha + ":" + file);
   }
-  const c = JSON.parse(
-    read(
-      challenge === "default"
-        ? "aptllm.json"
-        : "challenges/" + challenge + "/aptllm.json",
-    ),
+  const manifest = read(
+    challenge === "default"
+      ? "aptllm.json"
+      : "challenges/" + challenge + "/aptllm.json",
   );
-  check(
-    ["min", "max"].includes(c.direction) &&
-      Number.isSafeInteger(c.timeoutMs) &&
-      c.timeoutMs > 0,
-    "Invalid evaluation policy",
-  );
-  check(!c.seeds, "Repeated-seed scoring is unsupported");
+  check(manifest.length <= 1048576, "Manifest exceeds 1 MiB");
+  const c = challengeJSON(manifest);
+  checkContract(c, challenge);
   const proposals = c.proposalInputs ?? [];
   const all = [c.solution, ...c.inputs, ...proposals];
   check(
-    all.length === new Set(all).size && all.length <= 129,
+    all.length === new Set(all.map((p) => path(p).toLowerCase())).size &&
+      all.length <= 129,
     "Duplicate paths or too many inputs",
   );
   const files = new Map(all.map((p) => [p, read(p)]));
   check(
+    c.inputs.every((p) => files.get(p).length <= 1048576) &&
+      c.inputs.reduce((n, p) => n + files.get(p).length, manifest.length) <=
+        8388608,
+    "Fixed inputs exceed 1 MiB per file or 8 MiB including the manifest",
+  );
+  const original = files.get(c.solution);
+  check(
+    original.length <= 262144 &&
+      !original.includes(0) &&
+      Buffer.from(original.toString()).equals(original),
+    "Expected a UTF-8 solution up to 256 KiB",
+  );
+  check(
     [...files.values()].reduce((n, b) => n + b.length, 0) <= 8388608,
     "Inputs exceed 8 MiB",
   );
-  return {
+  const snapshot = {
     c,
+    challenge,
+    executable,
     files,
     read,
     head,
     revision,
     benchmark: fingerprint(c, files),
-    original: files.get(c.solution).toString(),
+    original: original.toString(),
   };
+  checkCandidate(snapshot, snapshot.original);
+  return snapshot;
 }
-export function score(c, data) {
+export function score(c, data, guards = []) {
   if (c.receiptSchema)
     check(
       typeof data.receipt === "string" &&
+        Buffer.byteLength(data.receipt) <= 262144 &&
         JSON.parse(data.receipt).schema === c.receiptSchema,
       "Invalid receipt",
     );
@@ -134,6 +151,14 @@ export function score(c, data) {
     return data.score;
   }
   let total = 0;
+  const expected = new Set(c.criteria.map((x) => x.name));
+  for (const g of guards) expected.add(g.metric);
+  check(
+    data.metrics &&
+      Object.keys(data.metrics).length === expected.size &&
+      [...expected].every((name) => Object.hasOwn(data.metrics, name)),
+    "Metric mismatch",
+  );
   check(
     c.criteria.some((x) => x.weight > 0),
     "Missing scoring weight",
@@ -153,12 +178,20 @@ export function score(c, data) {
         (x.scale ?? 1) > 0,
       "Invalid criterion",
     );
-    total +=
-      (((x.direction === c.direction ? 1 : -1) * n) / (x.scale ?? 1)) *
-      x.weight;
+    if (x.weight)
+      total +=
+        (((x.direction === c.direction ? 1 : -1) * n) / (x.scale ?? 1)) *
+        x.weight;
   }
   check(Number.isFinite(total), "Invalid composite");
   return total;
+}
+export function holdsCriteria(c, base, current) {
+  return (c.criteria ?? []).every(({ name, direction }) =>
+    direction === "max"
+      ? current?.[name] >= base?.[name]
+      : current?.[name] <= base?.[name],
+  );
 }
 // rustup otherwise looks for toolchains under the empty evaluation HOME.
 function evaluatorPath(c) {
@@ -176,43 +209,100 @@ function evaluatorPath(c) {
   }
   return process.env.PATH;
 }
+// Keep the staged program and its ordinary child processes in one POSIX
+// group. A compiler may outlive a successful parent as well as a timeout.
+// This cleans up trusted tools. It cannot isolate an untrusted checkout.
+export function runTool(
+  program,
+  args,
+  { cwd, env, timeout, input, maxBuffer },
+) {
+  const grouped = process.platform !== "win32";
+  const stop = performance.now() + timeout;
+  const child = Bun.spawnSync([program, ...args], {
+    cwd,
+    env,
+    timeout,
+    maxBuffer,
+    detached: grouped,
+    killSignal: "SIGKILL",
+    stdin: input ? Buffer.from(input) : "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (grouped && Number.isSafeInteger(child.pid) && child.pid > 1) {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch (error) {
+      if (error.code !== "ESRCH")
+        throw Error("Could not stop the tool's process group");
+    }
+  }
+  check(performance.now() <= stop, "Tool timed out");
+  check(
+    child.stdout.length <= maxBuffer && child.stderr.length <= maxBuffer,
+    "Tool output exceeded limit",
+  );
+  check(child.success, "Tool exited unsuccessfully");
+  return child.stdout;
+}
+
 export function command(snapshot, candidate, deadline, prompt) {
+  checkCandidate(snapshot, candidate);
+  if (!prompt && snapshot.c.validate) {
+    try {
+      staged(snapshot, candidate, deadline, undefined, true);
+    } catch {
+      throw Error("Validation failed or timed out. Score withheld.");
+    }
+  }
+  return staged(snapshot, candidate, deadline, prompt, false);
+}
+
+// A validator may modify its copy. The evaluator always sees the same original
+// bytes in a fresh directory, with the same remaining campaign deadline.
+function staged(snapshot, candidate, deadline, prompt, validating) {
   const { c, files } = snapshot;
   const dir = mkdtempSync(join(tmpdir(), "aptllm-"));
   try {
     for (const p of [
       c.solution,
-      ...c.inputs,
+      ...(validating ? (snapshot.validationInputs ?? c.inputs) : c.inputs),
       ...(prompt ? (c.proposalInputs ?? []) : []),
     ]) {
       const dest = join(dir, p);
       mkdirSync(dirname(dest), { recursive: true });
       writeFileSync(dest, p === c.solution ? candidate : files.get(p), {
         flag: "wx",
+        mode: snapshot.executable?.has(p) ? 0o700 : 0o600,
       });
     }
-    const [program, ...args] = prompt ? c.propose : c.evaluate;
-    const timeout = Math.floor(
-      Math.min(c.timeoutMs, deadline - performance.now()),
-    );
-    check(timeout > 0, "Time budget exhausted");
+    const [program, ...args] = validating
+      ? c.validate
+      : prompt
+        ? c.propose
+        : c.evaluate;
     const env = {
       PATH: evaluatorPath(c),
+      APTLLM_CHALLENGE: snapshot.challenge ?? "default",
       HOME: dir,
       TMPDIR: dir,
       LANG: "C",
       ...(process.env.PMETAL_BIN ? { PMETAL_BIN: process.env.PMETAL_BIN } : {}),
     };
-    const output = execFileSync(program, args, {
+    const timeout = Math.floor(
+      Math.min(c.timeoutMs, deadline - performance.now()),
+    );
+    check(timeout > 0, "Time budget exhausted");
+    const output = runTool(program, args, {
       cwd: dir,
       env,
       timeout,
-      killSignal: "SIGKILL",
       maxBuffer: 1048576,
       input: prompt ? JSON.stringify(prompt) : "",
-      stdio: ["pipe", "pipe", "pipe"],
     });
-    return JSON.parse(output);
+    check(performance.now() <= deadline, "Time budget exhausted");
+    if (!validating) return JSON.parse(output);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -239,6 +329,18 @@ export function journal(file) {
           "SELECT coalesce(max(json_extract(body,'$.attempt')),0) n FROM trials WHERE scope=? AND json_extract(body,'$.task')=?",
         )
         .get(scope, task).n;
+    },
+    // Inspect digests alone. A history can hold large candidates and receipts.
+    measured(scope) {
+      const digests = new Set();
+      for (const row of db
+        .query(
+          "SELECT json_extract(body,'$.digest') AS digest FROM trials WHERE scope=? AND json_extract(body,'$.score') IS NOT NULL",
+        )
+        .iterate(scope)) {
+        if (row.digest) digests.add(row.digest);
+      }
+      return digests;
     },
     leader(scope, direction) {
       const order = direction === "max" ? "DESC" : "ASC";
@@ -313,14 +415,18 @@ export function experiment(snapshot, store, options) {
     deadline = start + seconds * 1000;
   let best = null,
     baseline = null,
+    baselineMetrics,
     count = 0;
   const incumbent = from ? undefined : store.leader(scope, c.direction);
-  const seen = new Set();
+  const seen = store.measured(scope);
   let validProposals = 0;
   for (let i = 0; i < evaluations && performance.now() < deadline; i++) {
+    // History guides every proposal. Only a measurement from this job can
+    // become its winner. Always measure the requested starting point afresh.
     const parent =
-      i === 1 &&
+      i > 0 &&
       incumbent &&
+      holdsCriteria(c, baselineMetrics, incumbent.metrics) &&
       (c.direction === "max"
         ? incumbent.score > best.score
         : incumbent.score < best.score)
@@ -377,10 +483,7 @@ export function experiment(snapshot, store, options) {
         if (typeof proposal.note === "string")
           trial.note = proposal.note.slice(0, 4000);
       }
-      check(
-        typeof candidate === "string" && Buffer.byteLength(candidate) <= 262144,
-        "Invalid candidate",
-      );
+      checkCandidate(snapshot, candidate);
       trial.candidate = candidate;
       trial.digest = hash(candidate);
       try {
@@ -396,13 +499,20 @@ export function experiment(snapshot, store, options) {
       } catch {
         /* Free-form solutions are excluded from numeric memory. */
       }
-      check(!seen.has(trial.digest), "Duplicate candidate");
+      if (i) check(!seen.has(trial.digest), "Duplicate candidate");
       seen.add(trial.digest);
       const result = command(snapshot, candidate, deadline);
       trial.metrics = result.metrics;
       trial.receipt = result.receipt;
       trial.score = score(c, result);
-      if (i) validProposals++;
+      if (!i) baselineMetrics = trial.metrics;
+      if (i) {
+        check(
+          holdsCriteria(c, baselineMetrics, trial.metrics),
+          "Development criterion regressed",
+        );
+        validProposals++;
+      }
       if (i === 0 && options.expected !== undefined)
         check(trial.score === options.expected, "Checkpoint score changed");
     } catch (e) {

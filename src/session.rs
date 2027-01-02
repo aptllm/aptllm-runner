@@ -1,8 +1,7 @@
-use crate::{
-    Args, Journal, Snapshot, Worker, better, head, regressions, save, snapshot::numeric_json,
-};
+use crate::{Args, Journal, Snapshot, Worker, better, head, regressions, save};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::{fs, process::Command, time::Duration};
 use tokio::time::{sleep, timeout};
@@ -29,7 +28,7 @@ pub async fn local(args: &Args, worker: &mut Worker) -> Result<()> {
         }
         let review = timeout(
             Duration::from_secs(args.seconds),
-            worker.search(args.evaluations, None, None),
+            worker.search(args.evaluations, args.seconds, None, None),
         )
         .await
         .context("Cycle timed out")??;
@@ -89,9 +88,9 @@ async fn replay(
     let point: Vec<f64> = serde_json::from_value(review["candidate"].clone())?;
     let winner = review["winner"].as_u64().context("Missing winner")?;
     ensure!(head(root)? == *revision, "Checkout changed");
-    let (base, _) = snap.measure(&snap.original, false).await?;
-    let (best, _) = snap.measure(&point, false).await?;
-    let (reference, a) = snap.measure(&snap.original, true).await?;
+    let (base, baseline_metrics) = snap.baseline(false).await?;
+    let (best, proposal_metrics) = snap.measure(&point, false).await?;
+    let (reference, a) = snap.baseline(true).await?;
     let (score, b) = snap.measure(&point, true).await?;
     let confirmation = &review["confirmation"];
     ensure!(
@@ -102,7 +101,8 @@ async fn replay(
             && confirmation["reference"].as_f64() == Some(reference)
             && confirmation["score"].as_f64() == Some(score)
             && confirmation["metrics"] == json!([a, b])
-            && regressions(&c.confirmation.guards, &a, &b)?.is_empty(),
+            && regressions(&c.guards(false), &baseline_metrics, &proposal_metrics)?.is_empty()
+            && regressions(&c.guards(true), &a, &b)?.is_empty(),
         "Draft replay changed"
     );
     let name = &c.solution;
@@ -112,7 +112,7 @@ async fn replay(
         .output()?;
     ensure!(original.status.success(), "Missing solution");
     let temp = tempfile::tempdir()?;
-    let candidate = numeric_json(&point)?;
+    let candidate = snap.numeric_json(&point)?;
     for (side, content) in [("a", &original.stdout[..]), ("b", candidate.as_bytes())] {
         let path = temp.path().join(side).join(name);
         fs::create_dir_all(path.parent().unwrap())?;
@@ -145,11 +145,37 @@ async fn replay(
         .tempdir_in(path.parent().unwrap())
         .context("Create private draft directory")?;
     let benchmark = snap.fingerprint()?;
+    let confirmation_pin = snap.confirmation_fingerprint(&benchmark)?;
+    let validated = c.validate.is_some();
+    let mut argv = vec![
+        "aptllm",
+        "--challenge",
+        snap.challenge(),
+        "--expect-benchmark",
+        &benchmark,
+        "review",
+        "--base",
+        revision,
+    ];
+    if validated {
+        argv.push("--require-validation");
+    }
+    argv.extend(["--expect-confirmation", &confirmation_pin, "--dry-run"]);
+    let command = argv.join(" ");
     let mut evidence = review.clone();
     evidence.as_object_mut().unwrap().remove("journal");
     evidence["settings"] = state.settings.clone();
     evidence["benchmark"] = json!(benchmark);
     evidence["replayEvaluations"] = json!(4);
+    evidence["replayValidations"] = json!(if validated { 4 } else { 0 });
+    evidence["validation"] = json!(if validated { "passed" } else { "undeclared" });
+    evidence["preview"] = json!({
+        "challenge": snap.challenge(), "base": revision,
+        "benchmark": benchmark, "confirmationFingerprint": confirmation_pin,
+        "baseSha256": hex::encode(Sha256::digest(&original.stdout)),
+        "workingSha256": hex::encode(Sha256::digest(candidate.as_bytes())),
+        "argv": argv, "command": command,
+    });
     fs::write(tmp.path().join("candidate.patch"), diff.stdout)?;
     fs::write(
         tmp.path().join("review.json"),
@@ -158,11 +184,23 @@ async fn replay(
     ensure!(head(root)? == *revision, "Checkout changed");
     // Publish PR.md last as the completion marker, without renaming a directory tree.
     let mut marker = tempfile::NamedTempFile::new_in(tmp.path())?;
-    std::io::Write::write_all(&mut marker,
-        format!(
-            "Update {name}\n\nBase {revision}\n\nBenchmark {benchmark}\n\nTrial {winner} moved development from {base} to {best} and confirmation from {reference} to {score}. All four measurements replayed locally. Review the patch and validate independently before adoption.\n"
-        ).as_bytes(),
-    )?;
+    let validation = if validated {
+        "Required validation passed for the base and the edit on both replays."
+    } else {
+        "No validation command was declared. Check correctness separately."
+    };
+    let body = format!(
+        "Update {name}\n\nBase `{revision}` · benchmark `{benchmark}`\n\n\
+         Development moved from {base} to {best}.\n\
+         Confirmation moved from {reference} to {score}.\n\n\
+         {validation}\n\n\
+         ### Review this edit\n\n\
+         In a clean checkout of the base commit, inspect and apply `candidate.patch`. Preview with AptLLM CLI v0.15.0 or later.\n\n\
+         ```sh\n{command}\n```\n\n\
+         Match both file hashes to `review.json`. Inspect the evaluator and run the project tests, including a test that would catch a shortcut. Review the budget before running the returned plan in isolation.\n\n\
+         Trial {winner}. Independent review is still required.\n"
+    );
+    std::io::Write::write_all(&mut marker, body.as_bytes())?;
     marker.as_file().sync_all()?;
     marker
         .persist_noclobber(tmp.path().join("PR.md"))

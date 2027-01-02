@@ -8,6 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { checkConfirmation, checkFields } from "../contract.js";
 
 function policy(root, name) {
   let path = root;
@@ -29,6 +30,21 @@ function policy(root, name) {
 }
 
 function measure(config, confirm) {
+  checkFields(config);
+  // This receipt is specific to this repository's six simple policies. Never
+  // turn an unsupported gate or result profile into a passing PR check.
+  for (const field of ["validate", "tests", "criteria", "seeds", "receiptSchema", "subjects", "volunteer"]) {
+    if (Object.hasOwn(config, field)) throw Error("Unsupported policy field " + field + ". Use aptllm compare.");
+  }
+  if (!Array.isArray(config.evaluate) || !Array.isArray(config.inputs) ||
+    (config.status !== undefined && config.status !== "open"))
+    throw Error("Unsupported policy profile. Use aptllm compare.");
+  checkConfirmation(config);
+  // This repository receipt measures in a checkout. It cannot withhold files
+  // during development the way the staged runner and CLI can.
+  const hidden = config.confirmation.inputs;
+  if (hidden !== undefined && (!Array.isArray(hidden) || hidden.length))
+    throw Error("Use aptllm compare for separate confirmation files.");
   const [exe, ...args] = config.evaluate;
   if (confirm) args.push(config.confirmation.flag);
   const result = JSON.parse(execFileSync(exe, args, { timeout: 30000 }));

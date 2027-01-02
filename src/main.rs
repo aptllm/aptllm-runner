@@ -1,6 +1,8 @@
 //! Local research on committed numeric AptLLM challenges. No checkout writes outside .aptllm.
+mod decimal;
 mod hosted;
 mod progress;
+mod scoring;
 mod search;
 mod session;
 mod snapshot;
@@ -20,7 +22,7 @@ use std::{
     time::Duration,
 };
 use studio::Studio;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 #[derive(Parser)]
 #[command(
@@ -75,6 +77,23 @@ struct Args {
 }
 struct Grid(Vec<[f64; 3]>);
 impl Grid {
+    fn checked_limits(&self, declared: Option<&[[f64; 3]]>) -> Result<Point> {
+        let maxima = self.limits()?;
+        if let Some(bounds) = declared {
+            let allowed = Grid(bounds.to_vec());
+            allowed.limits()?;
+            allowed.encode(&self.0.iter().map(|b| b[0]).collect::<Vec<_>>())?;
+            allowed.encode(&self.0.iter().map(|b| b[1]).collect::<Vec<_>>())?;
+            for (axis, outer) in self.0.iter().zip(bounds) {
+                let stride = axis[2] / outer[2];
+                ensure!(
+                    stride.round() >= 1.0 && (stride - stride.round()).abs() < 1e-6,
+                    "Search must stay on the declared challenge grid"
+                );
+            }
+        }
+        Ok(maxima)
+    }
     fn limits(&self) -> Result<Point> {
         ensure!((1..=64).contains(&self.0.len()), "Expected 1–64 dimensions");
         self.0
@@ -121,7 +140,9 @@ impl Grid {
 #[derive(Serialize, Deserialize)]
 struct Trial {
     point: Point,
-    score: f64,
+    score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
     parent: usize,
     options: Vec<Point>,
     choice: usize,
@@ -135,6 +156,22 @@ struct Journal {
     settings: Value,
     trials: Vec<Trial>,
     reviews: Vec<Value>,
+}
+impl Journal {
+    fn bind(&mut self, snap: &Snapshot) -> Result<()> {
+        let benchmark = snap.fingerprint()?;
+        // Legacy journals are safe to resume only if the old runner enforced
+        // every scoring rule in this exact committed challenge.
+        if self.settings.get("benchmark").is_none() && snap.c.validate.is_none() {
+            ensure!(self.settings.is_object(), "Invalid journal settings");
+            self.settings["benchmark"] = json!(benchmark);
+        }
+        ensure!(
+            self.settings["benchmark"] == benchmark,
+            "Journal predates validation or uses different rules. Start a new --series."
+        );
+        Ok(())
+    }
 }
 fn save(path: &Path, state: &impl Serialize) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
@@ -155,7 +192,12 @@ fn regressions(guards: &[Guard], a: &Value, b: &Value) -> Result<Vec<String>> {
         let end = b[&g.metric]
             .as_f64()
             .context("Missing confirmation candidate metric")?;
-        if better(&g.direction, start, end) && (start - end).abs() > g.tolerance {
+        let (a, b) = if g.direction == "max" {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        if a > b && decimal::exceeds(a, b, g.tolerance) {
             failed.push(g.metric.clone());
         }
     }
@@ -194,24 +236,29 @@ async fn run(args: Args) -> Result<()> {
         .context("A native search is active for this challenge")?;
     let path = dir.join(format!("{}.json", args.series));
     if let Some(index) = args.pack.or(args.redraft) {
-        let state: Journal = serde_json::from_reader(File::open(&path)?)?;
+        let mut state: Journal = serde_json::from_reader(File::open(&path)?)?;
+        state.bind(&snap)?;
         ensure!(
             state.settings["revision"] == snap.revision
                 && state.settings["challenge"] == args.challenge,
             "Journal mismatch"
         );
         let grid = Grid(serde_json::from_value(state.settings["bounds"].clone())?);
-        let maxima = grid.limits()?;
+        let maxima = grid.checked_limits(c.bounds.as_deref())?;
+        grid.encode(&snap.original)?;
         let trial = state
             .trials
             .get(index.get() - 1)
             .context("Unknown attempt")?;
+        let score = trial
+            .score
+            .context("Attempt failed validation. No score available.")?;
         ensure!(
             trial.point.len() == maxima.len()
                 && trial.point.iter().zip(maxima).all(|(&v, hi)| v <= hi),
             "Invalid journal point"
         );
-        let candidate = snapshot::numeric_json(&grid.decode(&trial.point))?;
+        let candidate = snap.numeric_json(&grid.decode(&trial.point))?;
         if args.redraft.is_some() {
             let review = state
                 .reviews
@@ -221,7 +268,7 @@ async fn run(args: Args) -> Result<()> {
             ensure!(
                 serde_json::from_value::<Vec<f64>>(review["candidate"].clone())?
                     == grid.decode(&trial.point)
-                    && review["best"].as_f64() == Some(trial.score),
+                    && review["best"].as_f64() == Some(score),
                 "Trial does not match review"
             );
             if args.hosted.workspace.is_some() {
@@ -237,6 +284,12 @@ async fn run(args: Args) -> Result<()> {
             }
             return session::draft(&args, &root, &snap, &path, &state, review).await;
         }
+        if c.validate.is_some() {
+            ensure!(
+                snap.measure(&grid.decode(&trial.point), false).await?.0 == score,
+                "Replay changed"
+            );
+        }
         let digest = hex::encode(Sha256::digest(candidate.as_bytes()));
         println!(
             "{}",
@@ -249,7 +302,7 @@ async fn run(args: Args) -> Result<()> {
         None => c.bounds.clone().context("Specify --bounds")?,
     };
     let grid = Grid(bounds);
-    let maxima = grid.limits()?;
+    let maxima = grid.checked_limits(c.bounds.as_deref())?;
     let start = grid.encode(&snap.original)?;
     let axes = &args.hosted.idea_axes;
     ensure!(
@@ -284,6 +337,7 @@ async fn run(args: Args) -> Result<()> {
         );
     }
     let mut settings = json!({"revision":snap.revision,"challenge":args.challenge,"model":args.model,"bounds":grid.0,"policy":policy,"direction":c.direction,"version":env!("CARGO_PKG_VERSION")});
+    settings["benchmark"] = json!(snap.fingerprint()?);
     if let Some(config) = adaptive {
         settings["policy"] = json!({"adaptive":config});
     }
@@ -291,7 +345,8 @@ async fn run(args: Args) -> Result<()> {
         settings["campaign"] = json!({"evaluations":args.evaluations,"seconds":args.seconds,"draft":args.draft_seconds});
     }
     let state: Journal = if path.try_exists()? {
-        let data: Journal = serde_json::from_reader(File::open(&path)?)?;
+        let mut data: Journal = serde_json::from_reader(File::open(&path)?)?;
+        data.bind(&snap)?;
         ensure!(
             data.settings == settings,
             "Use a fresh --series for different search settings"
@@ -343,6 +398,7 @@ impl Worker {
     async fn search(
         &mut self,
         evaluations: u32,
+        seconds: u64,
         assignment: Option<&str>,
         axis: Option<usize>,
     ) -> Result<Value> {
@@ -358,6 +414,11 @@ impl Worker {
             policy,
             adaptive,
         } = self;
+        // Match the Bun campaign. Keep the full-cycle timeout outside
+        // this function so the held-out pair cannot exceed the total budget.
+        let fraction = (2.0 / f64::from(evaluations)).max(0.2);
+        let search_until =
+            Instant::now() + Duration::from_secs_f64(seconds as f64 * (1.0 - fraction));
         let c = &snap.c;
         let eligible = |p: &Point| {
             axis.is_none_or(|a| {
@@ -369,7 +430,8 @@ impl Worker {
         };
         let mut seen: HashSet<_> = state.trials.iter().map(|r| r.point.clone()).collect();
         seen.insert(start.clone());
-        let (baseline, _) = snap.measure(&snap.original, false).await?;
+        let (baseline, reference_metrics) = snap.baseline(false).await?;
+        let floors = c.guards(false);
         let begin = state.trials.len();
         let mut parent = start.clone();
         let mut parent_id = 0;
@@ -384,10 +446,15 @@ impl Worker {
             if !eligible(&t.point) {
                 continue;
             }
-            let improved = better(&c.direction, t.score, leader);
+            let Some(score) = t.score else {
+                // Rebuild the same policy state that a continuous run sees.
+                progress.observe(false);
+                continue;
+            };
+            let improved = better(&c.direction, score, leader);
             progress.observe(improved);
             if improved {
-                leader = t.score;
+                leader = score;
                 parent = t.point.clone();
                 parent_id = i + 1;
             }
@@ -395,6 +462,9 @@ impl Worker {
         let mut winner = None;
         let mut best = baseline;
         for _ in 0..evaluations - 3 {
+            if Instant::now() >= search_until {
+                break;
+            }
             ensure!(head(root)? == snap.revision, "HEAD changed");
             let seed = state.trials.len() as u64 + 1;
             let active = adaptive.map_or(*policy, |config| progress.policy(config));
@@ -423,18 +493,20 @@ impl Worker {
                     .trials
                     .iter()
                     .rev()
-                    .filter(|t| eligible(&t.point))
+                    .filter(|t| t.score.is_some() && eligible(&t.point))
                     .take(16)
                     .map(|r| json!([r.point, r.score]))
                     .collect();
-                client
-                    .choose(
-                        json!({"incumbent":[parent,leader],"recent":rows}),
-                        &options,
-                        maxima,
-                        &c.direction,
-                    )
-                    .await?
+                let choice = client.choose(
+                    json!({"incumbent":[parent,leader],"recent":rows}),
+                    &options,
+                    maxima,
+                    &c.direction,
+                );
+                match timeout_at(search_until, choice).await {
+                    Ok(selected) => selected?,
+                    Err(_) => break,
+                }
             } else {
                 0
             };
@@ -445,16 +517,46 @@ impl Worker {
                 grid.encode(&values)? == point,
                 "Unrepresentable grid coordinate"
             );
-            let (score, _) = snap.measure(&values, false).await?;
+            let measured = timeout_at(search_until, snap.proposal(&values)).await;
+            let (score, error) = match measured {
+                Err(_) => (
+                    None,
+                    Some("Proposal out of time. Score withheld.".to_owned()),
+                ),
+                Ok(Err(cause)) => return Err(cause),
+                Ok(Ok(Some((score, m))))
+                    if regressions(&floors, &reference_metrics, &m)?.is_empty() =>
+                {
+                    (Some(score), None)
+                }
+                Ok(Ok(Some(_))) => (
+                    None,
+                    Some("Development criterion regressed. Score withheld.".to_owned()),
+                ),
+                Ok(Ok(None)) => (None, Some("Validation failed. Score withheld.".to_owned())),
+            };
             state.trials.push(Trial {
                 point: point.clone(),
                 score,
+                error,
                 parent: parent_id,
                 choice,
                 policy: Some(active),
                 options,
             });
             let index = state.trials.len();
+            let Some(score) = score else {
+                progress.observe(false);
+                save(path, state)?;
+                eprintln!(
+                    "attempt {index}   {}",
+                    state.trials[index - 1]
+                        .error
+                        .as_deref()
+                        .unwrap_or("Score withheld")
+                );
+                continue;
+            };
             let improved = better(&c.direction, score, leader);
             progress.observe(improved);
             if improved {
@@ -470,15 +572,23 @@ impl Worker {
             eprintln!("attempt {index}   score {score:.6}   best this run {best:.6}");
         }
         let mut review = json!({"state":"no-gain","baseline":baseline,"best":best,"winner":winner,"start":begin,"proposals":state.trials.len()-begin,"journal":path});
+        let valid = state.trials[begin..]
+            .iter()
+            .filter(|t| t.score.is_some())
+            .count();
+        review["validProposals"] = json!(valid);
+        if valid == 0 && state.trials.len() > begin {
+            review["state"] = json!("no-valid-proposals");
+        }
         if let Some(id) = assignment {
             review["assignment"] = json!(id);
             review["axis"] = json!(axis);
         }
         if let Some(i) = winner {
             let values = grid.decode(&state.trials[i - 1].point);
-            let (reference, a) = snap.measure(&snap.original, true).await?;
+            let (reference, a) = snap.baseline(true).await?;
             let (confirmation, b) = snap.measure(&values, true).await?;
-            let failed = regressions(&c.confirmation.guards, &a, &b)?;
+            let failed = regressions(&c.guards(true), &a, &b)?;
             let decision = if !failed.is_empty() || better(&c.direction, reference, confirmation) {
                 "regression"
             } else if reference == confirmation {
@@ -522,6 +632,31 @@ mod tests {
         assert_eq!(g.encode(&[0.3, 15.]).unwrap(), vec![6, 2]);
         assert!(g.encode(&[0.31, 15.]).is_err());
         assert!(Grid(vec![[0., 1., 0.7]]).limits().is_err());
+    }
+    #[test]
+    fn guards_use_decimal_boundaries() {
+        for (start, end, tolerance, passes) in [
+            (0.8, 0.7, 0.1, true),
+            (0.8, 0.6999999999999998, 0.1, false),
+            (0.3, 0.19999999999999998, 0.1, false),
+            (0.1, -0.2, 0.3, true),
+            (1., -5e-324, 1., false),
+            (1e-7, 9e-8, 1e-8, true),
+        ] {
+            for (direction, a, b) in [("min", end, start), ("max", start, end)] {
+                let guards = [Guard {
+                    metric: "v".into(),
+                    direction: direction.into(),
+                    tolerance,
+                }];
+                let losses = regressions(&guards, &json!({"v":a}), &json!({"v":b})).unwrap();
+                assert_eq!(
+                    losses.is_empty(),
+                    passes,
+                    "{direction} {a} to {b} within {tolerance}"
+                );
+            }
+        }
     }
     #[test]
     fn guards_block_regressions() {

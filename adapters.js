@@ -2,7 +2,12 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { check, hash, score, command } from "./engine.js";
+import {
+  checkPoint as validate,
+  checkGrid,
+  checkCandidate,
+} from "./contract.js";
+import { check, hash, score, command, runTool } from "./engine.js";
 
 export function point(value) {
   const x = typeof value === "number" ? [value] : value;
@@ -12,23 +17,6 @@ export function point(value) {
     x.every(Number.isFinite)
     ? x
     : undefined;
-}
-function validate(bounds, x) {
-  check(
-    Array.isArray(x) &&
-      x.length === bounds.length &&
-      x.every((v, i) => {
-        const [lo, hi, step] = bounds[i],
-          k = (v - lo) / step;
-        return (
-          Number.isFinite(v) &&
-          lo <= v &&
-          v <= hi &&
-          Math.abs(Math.round(k) - k) < 1e-6
-        );
-      }),
-    "Point outside strategy bounds",
-  );
 }
 export function adapter(v, modelKey, snapshot) {
   check(
@@ -57,32 +45,16 @@ export function adapter(v, modelKey, snapshot) {
       .toString()
       .trim();
   const revision = git("rev-parse", "HEAD");
-  check(
-    /^[0-9a-f]{40}$/.test(revision) && git("rev-parse", "--show-prefix") === "",
-    "Expected strategy checkout root",
-  );
-  const source = git("cat-file", "blob", revision + ":strategy.js");
+  check(/^[0-9a-f]{40}$/.test(revision), "Expected a committed strategy");
+  // Git's :./ form resolves from the selected directory within a pinned
+  // checkout, so a repository can ship more than one solver.
+  const source = git("cat-file", "blob", revision + ":./strategy.js");
   const policy = JSON.parse(
-    git("cat-file", "blob", revision + ":challenges/tuning/policy.json"),
+    git("cat-file", "blob", revision + ":./challenges/tuning/policy.json"),
   );
-  const bounds = JSON.parse(v.bounds);
-  check(
-    Array.isArray(bounds) &&
-      bounds.length > 0 &&
-      bounds.length <= 64 &&
-      bounds.every(
-        (b) =>
-          Array.isArray(b) &&
-          b.length === 3 &&
-          b.every(Number.isFinite) &&
-          b[0] < b[1] &&
-          b[2] > 0 &&
-          Number.isSafeInteger(Math.round((b[1] - b[0]) / b[2])) &&
-          Math.abs((b[1] - b[0]) / b[2] - Math.round((b[1] - b[0]) / b[2])) <
-            1e-6,
-      ),
-    "Invalid strategy bounds",
-  );
+  const bounds =
+    v.bounds === undefined ? snapshot.c.bounds : JSON.parse(v.bounds);
+  checkGrid(bounds, snapshot.c.bounds);
   const original = JSON.parse(snapshot.original);
   validate(bounds, point(original));
   const useModel = v.model || v["model-url"] || v["allow-remote"];
@@ -133,6 +105,7 @@ export function adapter(v, modelKey, snapshot) {
     };
   }
   const description = {
+    digest: hash(JSON.stringify([source, policy])),
     memory: memory?.description,
     revision,
     bounds,
@@ -160,6 +133,7 @@ export function adapter(v, modelKey, snapshot) {
         });
       const input = {
         version: 1,
+        original: point(original),
         policy,
         bounds,
         attempt: prompt.attempt,
@@ -178,10 +152,9 @@ export function adapter(v, modelKey, snapshot) {
           );
           check(timeout > 0, "No time remaining");
           const indices = JSON.parse(
-            execFileSync(process.execPath, ["--no-env-file", "memory.js"], {
+            runTool(process.execPath, ["--no-env-file", "memory.js"], {
               cwd: dir,
               timeout,
-              killSignal: "SIGKILL",
               env: { HOME: dir, TMPDIR: dir, PATH: process.env.PATH },
               input: JSON.stringify({
                 rows: history,
@@ -190,7 +163,6 @@ export function adapter(v, modelKey, snapshot) {
                 policy: memory.description.policy,
               }),
               maxBuffer: 4096,
-              stdio: ["pipe", "pipe", "pipe"],
             }),
           );
           check(
@@ -216,14 +188,12 @@ export function adapter(v, modelKey, snapshot) {
         let result;
         try {
           result = JSON.parse(
-            execFileSync(process.execPath, ["--no-env-file", "strategy.js"], {
+            runTool(process.execPath, ["--no-env-file", "strategy.js"], {
               cwd: dir,
               timeout,
               env: { HOME: dir, TMPDIR: dir, PATH: process.env.PATH },
-              killSignal: "SIGKILL",
               input: JSON.stringify(input),
               maxBuffer: 16384,
-              stdio: ["pipe", "pipe", "pipe"],
             }),
           );
         } catch {
@@ -247,6 +217,7 @@ export function adapter(v, modelKey, snapshot) {
 
 // Only bounded numeric data crosses the replay boundary. Programs come from the verifier's checkout.
 export function pack(t, snapshot, challenge) {
+  checkCandidate(snapshot, t.candidate);
   check(
     Number.isFinite(t.score) && t.digest === hash(t.candidate),
     "Expected intact scored attempt",

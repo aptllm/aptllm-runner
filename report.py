@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import re
+import subprocess
 
 STYLE = """
 *{box-sizing:border-box}body{margin:0;background:#10141b;color:#eef4fc;font:15px system-ui}
@@ -19,6 +21,47 @@ svg{display:block;width:100%;margin:8px 0;background:#111722;border-radius:8px}
 a{color:#96c9ff;text-decoration:none}a:hover{text-decoration:underline}summary{cursor:pointer;margin:10px 0}
 td,th{text-align:left;padding:3px 9px 3px 0;color:#bccbe0;font:13px ui-monospace,monospace}
 """
+
+
+def objective(repo, name, review):
+    if "direction" in review and "metric" in review:
+        if review["direction"] not in ("min", "max") or not isinstance(review["metric"], str):
+            raise ValueError("Invalid recorded objective")
+        return review
+    # Older journals recorded the revision but omitted metric names. The
+    # current working tree may point at an entirely different experiment.
+    revision = review.get("revision", "")
+    if re.fullmatch(r"[a-f0-9]{40}", revision) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", name):
+        path = "aptllm.json" if name == "default" else f"challenges/{name}/aptllm.json"
+        spec = f"{revision}:{path}"
+        def read(*args):
+            return subprocess.check_output(["git", "--no-replace-objects", "cat-file", *args, spec],
+                                           cwd=repo, timeout=10, stderr=subprocess.DEVNULL,
+                                           env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "file"})
+        try:
+            if 0 < int(read("-s")) <= 1048576:
+                config = json.loads(read("blob"))
+                if isinstance(config, dict) and config.get("direction") in ("min", "max") and isinstance(config.get("metric"), str):
+                    return config
+        except (ValueError, OSError, subprocess.SubprocessError):
+            pass
+    return {"metric": "Original metric unavailable", "direction": "unknown"}
+
+
+def complete_review(folder, review):
+    files = [folder / name for name in ("candidate.patch", "review.json", "PR.md")]
+    if folder.is_symlink() or not all(f.is_file() and not f.is_symlink() for f in files):
+        return False
+    try:
+        if files[1].stat().st_size > 262144:
+            return False
+        packet = json.loads(files[1].read_bytes())
+        return packet.get("state") == "passed" and all(
+            review.get(k) and packet.get(k) == review[k]
+            for k in ("winner", "revision", "benchmark", "digest")
+        )
+    except (ValueError, OSError, AttributeError):
+        return False
 
 
 def chart(repo, review, direction):
@@ -34,6 +77,9 @@ def chart(repo, review, direction):
     values = [r["score"] for r in rows if r["score"] is not None]
     if not values:
         return ""
+    if direction not in ("min", "max"):
+        ids = ", ".join(escape(row["id"][:8]) for row in rows)
+        return f"<details><summary>Unranked attempts</summary>{ids}</details>"
     low, high = min(values), max(values)
     def y(v):
         fraction = (v-low)/(high-low) if high != low else .5
@@ -69,7 +115,6 @@ def render(plan, out):
         data = json.loads(path.read_text())
         if data["repository"] != repo.name or data["challenge"] != name:
             raise ValueError("Plan and report do not match")
-        cfg = json.loads((repo / "challenges" / name / "aptllm.json").read_text())
         review = data["review"]
         state = review["state"]
         models.add(data["model"])
@@ -78,6 +123,7 @@ def render(plan, out):
             cards.append(f'<article><strong>Blocked</strong><small>{escape(repo.name)} / {escape(name)}</small>'
                          f'<h2>{escape(data["reason"])}</h2><a href="{path.name}">Evidence</a></article>')
             continue
+        cfg = objective(repo, name, review)
         completed += 1
         proposals += data["validProposals"]
         passed += state == "passed"
@@ -95,7 +141,7 @@ def render(plan, out):
             card += "</p>"
         card += f'<a href="{path.name}">Evidence</a>'
         patch = out / f"review-{i:02d}/candidate.patch"
-        if patch.exists():
+        if state == "passed" and complete_review(patch.parent, review):
             card += f' · <a href="{patch.relative_to(out)}">Patch</a>'
         cards.append(card + "</article>")
     body = f"""<!doctype html><html lang="en"><meta charset="utf-8">
